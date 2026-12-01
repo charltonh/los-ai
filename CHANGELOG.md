@@ -1,11 +1,12 @@
 
 # Changelog
 
-## [1.0.4] - 2026-11-26
+## [1.0.5] - 2026-11-26
 ### Added
 - Conversation History dropdown
 ### Fixed
 - Fixed hermes agent Exit-1 bug
+- Canvas response blocks no longer show the agent's internal thinking / tool-activity transcript
 ### Removed
 - Removed deprecated Thinking tikbox
 

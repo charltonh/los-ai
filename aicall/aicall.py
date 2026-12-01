@@ -1917,6 +1917,68 @@ def _strip_thinking_blocks(text):
     return cleaned.strip()
 
 
+# Hermes draws its own working transcript — the files it writes and the diffs
+# of those writes — with a box-drawing gutter (U+2502) and, even in quiet mode
+# (-Q), prints that transcript on stdout ahead of the final answer.  LOS treats
+# stdout as the reply, so without stripping it the canvas response block (and
+# the history that is fed back to the agent on the next turn) fills with tens
+# of thousands of characters of internal scratch work.
+_AGENT_ACTIVITY_GUTTER = '\u2502'
+# A genuine activity transcript is almost entirely gutter lines (only wrapped
+# diff lines break the gutter).  A real answer that merely starts with a
+# markdown/ASCII table is far below this, so it is never truncated.
+_AGENT_ACTIVITY_MIN_GUTTER_RATIO = 0.75
+# Hermes opens the transcript with the file it just touched, so the first
+# gutter line carries a path (and the block carries diff hunks).  A table an
+# answer might legitimately start with does neither.
+_AGENT_ACTIVITY_MIN_LINES = 4
+
+
+def _strip_agent_activity(text):
+    """Drop a leading agent activity transcript from an agent's reply.
+
+    Hermes prefixes its reply with the tool-activity block it rendered while
+    working (``│ path/to/file``, ``│ @@ ... @@``, ``│ + ...``).  That block is
+    internal working data, not part of the answer, so it is removed here.
+
+    Only a *leading* block dominated by gutter lines is removed — the text is
+    returned unchanged when it does not start with a gutter line or when the
+    block looks like answer content (e.g. a table).
+    """
+    if not text:
+        return text or ''
+    lines = text.splitlines()
+    gutter = [i for i, line in enumerate(lines)
+              if line.lstrip().startswith(_AGENT_ACTIVITY_GUTTER)]
+    if len(gutter) < _AGENT_ACTIVITY_MIN_LINES or gutter[0] != 0:
+        return text
+    block_end = gutter[-1]
+    block = lines[:block_end + 1]
+    first = block[0].lstrip()[1:].strip()
+    # Hermes opens the transcript with the file it just touched and the block
+    # carries diff hunks.  Require both, so an answer that merely starts with
+    # a table (even one holding a path) is never truncated.
+    if '/' not in first or not any('@@' in line for line in block):
+        return text
+    if len(gutter) / float(block_end + 1) < _AGENT_ACTIVITY_MIN_GUTTER_RATIO:
+        return text
+    remainder = lines[block_end + 1:]
+    while remainder and not remainder[0].strip():
+        remainder.pop(0)
+    # Nothing but activity: let the caller's empty-reply fallback handle it
+    # instead of forwarding an empty string.
+    return '\n'.join(remainder).strip()
+
+
+def _clean_agent_reply(text):
+    """Normalise an agent reply before it is shown, saved or re-prompted.
+
+    Strips leaked chain-of-thought blocks *and* the leading tool-activity
+    transcript Hermes renders on stdout (see :func:`_strip_agent_activity`).
+    """
+    return _strip_agent_activity(_strip_thinking_blocks(text))
+
+
 # Hermes stderr fragments that mean "the gateway is unavailable", not "the
 # model produced nothing".  Hermes makes the gateway the single writer for
 # sessions, so `chat --continue <name> --create-if-missing` cannot create a
@@ -2540,7 +2602,7 @@ def call_agent(agent_config, prompt, los_config=None):
                     print(color("agent responded with: LLM request filed", 'bright_red', 'bold'),
                           file=sys.stderr)
                     sys.exit(1)
-                final_text = _strip_thinking_blocks(response_text)
+                final_text = _clean_agent_reply(response_text)
                 break
 
             # Only log intermediate (tool-call) turns as AGENT_RESPONSE.
@@ -2609,8 +2671,9 @@ def call_agent(agent_config, prompt, los_config=None):
                 final_text = ("Reached the maximum number of tool steps "
                               f"({max_steps}) without a final answer.")
 
-        # Never forward a leaked chain-of-thought block as the answer.
-        final_text = _strip_thinking_blocks(final_text)
+        # Never forward leaked chain-of-thought blocks or the agent's internal
+        # tool-activity transcript as the answer.
+        final_text = _clean_agent_reply(final_text)
         if not final_text:
             final_text = "Agent produced no final response."
 
@@ -2675,6 +2738,11 @@ def _format_history_block(messages, header="RECENT PROJECT HISTORY"):
     for m in messages:
         role = m.get('role', '?')
         content = (m.get('content') or '').strip()
+        # Older history entries can still carry the agent's tool-activity
+        # transcript ahead of the reply; the first line is all this block
+        # shows, so clean it before picking that line.
+        if role == 'assistant':
+            content = _strip_agent_activity(content)
         if not content:
             continue
         label = m.get('label')

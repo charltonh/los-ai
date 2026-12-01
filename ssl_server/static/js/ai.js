@@ -610,7 +610,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (content) {
-            html += `<pre class="ai-response-text">${escapeHtml(content.trim())}</pre>`;
+            // Drop the agent's internal tool-activity transcript (Hermes writes
+            // it to stdout ahead of the answer) so the window shows the reply only.
+            const strip = (window.canvasAPI && typeof window.canvasAPI.stripAgentActivity === 'function')
+                ? window.canvasAPI.stripAgentActivity
+                : function(t) { return t; };
+            const reply = strip(content);
+            if (reply) html += `<pre class="ai-response-text">${escapeHtml(reply.trim())}</pre>`;
         }
 
         if (label || timestamp) {

@@ -208,7 +208,14 @@
         },
 
         getCurrentTaskId: function() { return currentTaskId; },
-        getCurrentEntityPath: function() { return currentEntityPath; }
+        getCurrentEntityPath: function() { return currentEntityPath; },
+
+        /**
+         * Strip the leading tool-activity transcript Hermes prints on stdout
+         * (the ``│ path`` / ``│ @@`` / ``│ +`` diff block) from a reply.
+         * Shared with ai.js so the AI window shows the same clean text.
+         */
+        stripAgentActivity: stripAgentActivity
     };
 
     // --- History Loading ---
@@ -274,7 +281,8 @@
             const ctype   = anchorMsg ? (anchorMsg.type || 'llm') : 'llm';
 
             // Summary line: first line of user prompt (or assistant content if orphan)
-            const summarySource = pair.user ? pair.user.content : (pair.assistant ? pair.assistant.content : '');
+            const summarySource = pair.user ? pair.user.content
+                : (pair.assistant ? stripAgentActivity(pair.assistant.content) : '');
             const summaryLine   = (summarySource || '').split('\n')[0].trim();
             const summary       = summaryLine.length > 120 ? summaryLine.substring(0, 120) + '…' : summaryLine;
 
@@ -325,7 +333,7 @@
                                 ${rcBadge}
                                 <button class="canvas-copy-btn" data-copy-idx="${idx}" data-copy-role="assistant" title="Copy response">📋 Copy</button>
                             </div>
-                            <div class="canvas-pair-section-content canvas-response-text">${formatContent(pair.assistant.content)}</div>
+                            <div class="canvas-pair-section-content canvas-response-text">${formatContent(stripAgentActivity(pair.assistant.content))}</div>
                         </div>
                     `;
                 } else if (!pair.user) {
@@ -563,7 +571,8 @@
         if (role === 'user' && pair.user && pair.user.content) {
             rawText = pair.user.content;
         } else if (role === 'assistant' && pair.assistant && pair.assistant.content) {
-            rawText = pair.assistant.content;
+            // Copy the answer only — not the agent's internal activity transcript.
+            rawText = stripAgentActivity(pair.assistant.content);
         }
 
         if (!rawText) return;
@@ -598,6 +607,45 @@
         // Line breaks
         escaped = escaped.replace(/\n/g, '<br>');
         return escaped;
+    }
+
+    // Hermes prefixes its reply with the tool-activity transcript it rendered
+    // while working — files written and their diffs — each line behind a
+    // box-drawing gutter ("│ path", "│ @@ ... @@", "│ + ...").  New responses
+    // are cleaned in aicall.py, but entries already in history.json still
+    // carry that block, so drop it here too and only ever show the answer.
+    // Mirrors _strip_agent_activity() in aicall/aicall.py.
+    const AGENT_ACTIVITY_GUTTER = '\u2502';
+    const AGENT_ACTIVITY_MIN_GUTTER_RATIO = 0.75;
+    const AGENT_ACTIVITY_MIN_LINES = 4;
+
+    function stripAgentActivity(text) {
+        if (!text) return '';
+        const lines = String(text).split('\n');
+        let first = -1;
+        let last = -1;
+        let count = 0;
+        for (let i = 0; i < lines.length; i++) {
+            if (lines[i].replace(/^\s+/, '').startsWith(AGENT_ACTIVITY_GUTTER)) {
+                if (first < 0) first = i;
+                last = i;
+                count++;
+            }
+        }
+        // Not a leading activity block: leave the text untouched.
+        if (count < AGENT_ACTIVITY_MIN_LINES || first !== 0) return text;
+        const block = lines.slice(0, last + 1);
+        const head = block[0].replace(/^\s+/, '').slice(AGENT_ACTIVITY_GUTTER.length).trim();
+        // Hermes opens the block with the file it touched (a path) and the
+        // block carries diff hunks.  Require both, so an answer that merely
+        // starts with a table (even one holding a path) is left alone.
+        if (head.indexOf('/') < 0 || !block.some(function(l) { return l.indexOf('@@') >= 0; })) {
+            return text;
+        }
+        if (count / (last + 1) < AGENT_ACTIVITY_MIN_GUTTER_RATIO) return text;
+        const remainder = lines.slice(last + 1);
+        while (remainder.length && !remainder[0].trim()) remainder.shift();
+        return remainder.join('\n').trim();
     }
 
     // --- Streaming ---
