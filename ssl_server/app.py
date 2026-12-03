@@ -831,6 +831,29 @@ def _find_todo_file_with_id(entity_abs, item_id):
     return None
 
 
+def _project_dir_conflict_response(source_abs, target_abs, item_id):
+    """Conflict guard for moves that carry a task's data/project/<id> directory.
+
+    Notes live in `<entity>/data/project/<id>/notes` and the AI history in
+    `.../history.json`, so they move together with the item.
+
+    Returns a 409 response when the target entity already has a project
+    directory for this item (the caller must then abort *before* touching
+    either side, so an error never leaves a half-moved item behind).
+    Returns None when the move may proceed.
+    """
+    src_proj = os.path.join(source_abs, 'data', 'project', str(item_id))
+    dst_proj = os.path.join(target_abs, 'data', 'project', str(item_id))
+    if os.path.isdir(src_proj) and os.path.exists(dst_proj):
+        return jsonify({
+            "error": (
+                f"Project directory already exists at destination: "
+                f"data/project/{item_id} — please resolve the conflict manually before moving."
+            )
+        }), 409
+    return None
+
+
 def _move_todo_item(item_id, source_abs, target_abs, source_file,
                     user_root, target_entity_path):
     """Move a todo JSON line from source entity to target entity."""
@@ -875,6 +898,12 @@ def _move_todo_item(item_id, source_abs, target_abs, source_file,
     # Update the stored entity_path
     found_obj['entity_path'] = target_entity_path
 
+    # Refuse before touching either side if the destination already has a
+    # project directory for this item (notes / AI history conflict).
+    conflict = _project_dir_conflict_response(source_abs, target_abs, item_id)
+    if conflict:
+        return conflict
+
     # Write to target
     target_todo_file = os.path.join(target_abs, 'data', 'todo', 'todo')
     os.makedirs(os.path.dirname(target_todo_file), exist_ok=True)
@@ -888,13 +917,6 @@ def _move_todo_item(item_id, source_abs, target_abs, source_file,
     src_proj = os.path.join(source_abs, 'data', 'project', str(item_id))
     dst_proj = os.path.join(target_abs, 'data', 'project', str(item_id))
     if os.path.isdir(src_proj):
-        if os.path.exists(dst_proj):
-            return jsonify({
-                "error": (
-                    f"Project directory already exists at destination: "
-                    f"data/project/{item_id} — please resolve the conflict manually before moving."
-                )
-            }), 409
         try:
             os.makedirs(os.path.join(target_abs, 'data', 'project'), exist_ok=True)
             shutil.move(src_proj, dst_proj)
@@ -968,6 +990,12 @@ def _move_calendar_item(item_id, source_abs, target_abs,
         found_obj['extendedProps'] = {}
     found_obj['extendedProps']['entity_rel_path'] = target_entity_path
 
+    # Refuse before touching either side if the destination already has a
+    # project directory for this item (notes / AI history conflict).
+    conflict = _project_dir_conflict_response(source_abs, target_abs, item_id_str)
+    if conflict:
+        return conflict
+
     # Determine year/mmdd from the event's start date
     start_str = found_obj.get('start', '')
     try:
@@ -996,13 +1024,6 @@ def _move_calendar_item(item_id, source_abs, target_abs,
     src_proj = os.path.join(source_abs, 'data', 'project', item_id_str)
     dst_proj = os.path.join(target_abs, 'data', 'project', item_id_str)
     if os.path.isdir(src_proj):
-        if os.path.exists(dst_proj):
-            return jsonify({
-                "error": (
-                    f"Project directory already exists at destination: "
-                    f"data/project/{item_id_str} — please resolve the conflict manually before moving."
-                )
-            }), 409
         try:
             os.makedirs(os.path.join(target_abs, 'data', 'project'), exist_ok=True)
             shutil.move(src_proj, dst_proj)
@@ -1093,6 +1114,12 @@ def _move_cron_item(item_id, source_abs, target_abs, source_file,
     if not found_obj:
         return jsonify({"error": f"Cron entry '{item_id}' not found in source entity"}), 404
 
+    # Refuse before touching either side if the destination already has a
+    # project directory for this item (notes / AI history conflict).
+    conflict = _project_dir_conflict_response(source_abs, target_abs, item_id_str)
+    if conflict:
+        return conflict
+
     # Use the same filename in the target entity (e.g. 'cron', 'cycles', 'birthdays')
     src_filename = os.path.basename(abs_src) if abs_src else 'cron'
     target_cron_file = os.path.join(target_abs, 'data', 'cron', src_filename)
@@ -1108,13 +1135,6 @@ def _move_cron_item(item_id, source_abs, target_abs, source_file,
     src_proj = os.path.join(source_abs, 'data', 'project', item_id_str)
     dst_proj = os.path.join(target_abs, 'data', 'project', item_id_str)
     if os.path.isdir(src_proj):
-        if os.path.exists(dst_proj):
-            return jsonify({
-                "error": (
-                    f"Project directory already exists at destination: "
-                    f"data/project/{item_id_str} — please resolve the conflict manually before moving."
-                )
-            }), 409
         try:
             os.makedirs(os.path.join(target_abs, 'data', 'project'), exist_ok=True)
             shutil.move(src_proj, dst_proj)
@@ -3628,6 +3648,84 @@ def api_delete_project_history_entry(task_id):
     return jsonify({"success": True, "deleted": count})
 
 
+@app.route('/api/project/<task_id>/history/flag', methods=['POST'])
+@login_required
+def api_flag_project_history_entry(task_id):
+    """Set or clear the ``flagged`` marker on one history.json entry.
+
+    The canvas header's role icon toggles this to bookmark action items for
+    later. Entries are matched by their unique ``id`` when present, with the
+    flat list ``index`` as a fallback for legacy entries that predate IDs.
+    """
+    entity_rel_path = request.args.get('path', '')
+
+    entity_abs_path = get_entity_absolute_path(entity_rel_path)
+    if not entity_abs_path:
+        return jsonify({"error": "Invalid entity path"}), 400
+
+    proj_dir = get_project_dir(entity_abs_path, task_id)
+    if not proj_dir:
+        return jsonify({"error": "Invalid task ID"}), 400
+
+    user_root = get_user_root_path()
+    if not is_safe_path(user_root, proj_dir):
+        return jsonify({"error": "Invalid path"}), 403
+
+    data = request.json
+    if not data:
+        return jsonify({"error": "No data provided"}), 400
+
+    flagged = data.get('flagged', True)
+    if not isinstance(flagged, bool):
+        return jsonify({"error": "flagged must be a boolean"}), 400
+
+    message_id = data.get('id')
+    index = data.get('index')
+    if not message_id and not isinstance(index, int):
+        return jsonify({"error": "id or index is required"}), 400
+
+    history_file = os.path.join(proj_dir, 'history.json')
+    if not os.path.exists(history_file):
+        return jsonify({"error": "History file not found"}), 404
+
+    try:
+        with open(history_file, 'r', encoding='utf-8') as f:
+            history = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        return jsonify({"error": f"Failed to read history: {e}"}), 500
+
+    if not isinstance(history, list):
+        return jsonify({"error": "Invalid history format"}), 500
+
+    target = None
+    if message_id:
+        for entry in history:
+            if isinstance(entry, dict) and entry.get('id') == message_id:
+                target = entry
+                break
+    if target is None and isinstance(index, int):
+        if 0 <= index < len(history) and isinstance(history[index], dict):
+            target = history[index]
+
+    if target is None:
+        return jsonify({"error": "History entry not found"}), 404
+
+    # Keep the flag only while it is set so unflagged entries retain their
+    # original shape.  The canvas treats a missing field as "not flagged".
+    if flagged:
+        target['flagged'] = True
+    else:
+        target.pop('flagged', None)
+
+    try:
+        with open(history_file, 'w', encoding='utf-8') as f:
+            json.dump(history, f, indent=2, ensure_ascii=False)
+    except OSError as e:
+        return jsonify({"error": f"Failed to write history: {e}"}), 500
+
+    return jsonify({"success": True, "flagged": flagged, "id": target.get('id')})
+
+
 # --- Project token, agent report, per-project SSE, and job endpoints ---
 
 @app.route('/api/project/<task_id>/token', methods=['GET'])
@@ -4383,7 +4481,8 @@ def _run_aicall_streaming(stream_id, aicall_path, label, prompt, username, timeo
       LOS_SKIP_TASKS_DUMP      – 1 → omit the full agenda-wide CURRENT TASKS section
       LOS_SKIP_MEMORY_CONTEXT  – 1 → omit the memory-based RECENT CONVERSATION block
       LOS_HISTORY_LIMIT        – how many conversation blocks (prompt + response) to
-                                 inject from history.json; 'all' or 1/2/3/5/8/12/16/20
+                                 inject from history.json; 'all', '0' (no history),
+                                 or 1/2/3/5/8/12/16/20
       LOS_PROJECT_TOKEN        – per-project Bearer token (new)
       LOS_REPORT_URL           – full URL agents POST to with their responses (new)
       LOS_JOB_ID               – job identifier for this invocation (new)
@@ -4441,7 +4540,8 @@ def _run_aicall_streaming(stream_id, aicall_path, label, prompt, username, timeo
         'LOS_SKIP_MEMORY_CONTEXT': '1',
         # How many conversation blocks (prompt + response) aicall.py injects
         # from history.json — the AI window's "hist:" control.
-        'LOS_HISTORY_LIMIT':     history_limit or 'all',
+        # NOTE: '0' is meaningful ("no history"), so don't use `or 'all'` here.
+        'LOS_HISTORY_LIMIT':     'all' if history_limit in (None, '') else str(history_limit),
         'LOS_PROJECT_TOKEN':     project_token,
         'LOS_REPORT_URL':        report_url,
         'LOS_JOB_ID':            job_id,
@@ -4626,9 +4726,10 @@ def api_ai_stream_start():
 
     # The AI window's "hist:" dropdown: how many conversation blocks (prompt +
     # response) aicall.py injects from history.json.  'all' keeps the legacy
-    # label-aware window; anything else is one of the offered depths.
+    # label-aware window; '0' asks for no history at all (clean context);
+    # anything else is one of the offered depths.
     history_limit = str(data.get('history_limit', 'all')).strip().lower()
-    if history_limit not in ('all', '1', '2', '3', '5', '8', '12', '16', '20'):
+    if history_limit not in ('all', '0', '1', '2', '3', '5', '8', '12', '16', '20'):
         history_limit = 'all'
 
     # Generate a job_id for tracking this invocation in the project's jobs/

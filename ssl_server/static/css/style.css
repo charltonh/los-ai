@@ -2049,6 +2049,40 @@ body.sidebar-visible .dashboard {
 
 
 /* Modal Form Styling */
+/* Title row of the Create / Edit Task modal: keeps the normal <h2> look and
+   puts the entity dropdown inline, centred on the title text. */
+#event-modal-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--spacing-sm);
+}
+
+/* Entity dropdown in that title. Deliberately plain so it matches the other
+   form fields (normal weight, theme colours) and still looks like a <select>. */
+#event-entity-path {
+    max-width: 60%;
+    padding: var(--spacing-xs) var(--spacing-sm);
+    font-family: inherit;
+    font-size: calc(var(--font-size-md) + 1px);
+    font-weight: 400;
+    line-height: 1.2;
+    color: var(--text-color);
+    background-color: var(--input-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+#event-entity-path:focus {
+    outline: none;
+    border-color: var(--primary-color);
+}
+
+#event-entity-path:disabled {
+    cursor: default;
+}
+
 #event-form .form-group {
     margin-bottom: var(--spacing-md);
 }
@@ -3055,6 +3089,47 @@ body.dark-theme .canvas-title-project {
     margin-left: 0.5rem;
 }
 
+/* Title-bar collapse-all / expand-all buttons — one sits left of the title,
+   the other at the right edge of the header. They are only shown while the
+   canvas displays conversation blocks (canvas.js toggles
+   .canvas-title-controls-visible); on an empty canvas, or while the canvas
+   file viewer is open, they take no space at all. */
+.canvas-title-controls {
+    display: none;
+    align-items: center;
+    gap: var(--spacing-sm);
+    flex: 0 0 auto;
+}
+
+.canvas-title-controls.canvas-title-controls-visible {
+    display: flex;
+}
+
+/* Compact icon-only variant of .canvas-btn so it fits inside the title bar */
+.canvas-icon-btn {
+    background-color: rgba(255, 255, 255, 0.92);
+    /* Fixed dark slate: readable on the light chip in every theme (some
+       themes use a light-ish --secondary-color, e.g. solarized's teal). */
+    color: #334e68;
+    border: 1px solid rgba(255, 255, 255, 0.95);
+    border-radius: 4px;
+    padding: 0.18rem 0.42rem;
+    font-size: 0.78rem;
+    line-height: 1.2;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+    /* Appear/brighten smoothly (overrides .canvas-btn's background-only 0.3s) */
+    transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+
+.canvas-icon-btn:hover {
+    background-color: #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+.canvas-icon-btn:active {
+    background-color: #dbe6f0;
+}
+
 /* Canvas body wrapper */
 .canvas-body {
     display: flex;
@@ -3410,6 +3485,38 @@ body.dark-theme .canvas-title-project {
 .canvas-pair-role-icon {
     flex-shrink: 0;
     font-size: 0.9rem;
+    line-height: 1;
+    padding: 0 1px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: transform 0.12s ease, background 0.15s ease;
+}
+
+.canvas-pair-role-icon:hover {
+    background: rgba(74, 111, 165, 0.18);
+    transform: scale(1.15);
+}
+
+.canvas-pair-role-icon:focus-visible {
+    outline: 2px solid rgba(74, 111, 165, 0.6);
+    outline-offset: 1px;
+}
+
+/* Red flag: this conversation block is bookmarked as an action item */
+.canvas-pair-role-icon-flagged {
+    filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.35));
+}
+
+/* Brief green-check confirmation after a flag is cleared (3 s, matches
+   FLAG_CONFIRM_MS in canvas.js) */
+.canvas-pair-role-icon-confirm {
+    animation: canvas-flag-confirm 3s ease-out 1;
+}
+
+@keyframes canvas-flag-confirm {
+    0%   { transform: scale(1.35); }
+    20%  { transform: scale(1.1); }
+    100% { transform: scale(1); }
 }
 
 .canvas-pair-summary {
@@ -3587,6 +3694,9 @@ body.dark-theme .canvas-pair-header {
 }
 body.dark-theme .canvas-pair-clickable:hover {
     background: rgba(74, 111, 165, 0.15);
+}
+body.dark-theme .canvas-pair-role-icon:hover {
+    background: rgba(255, 255, 255, 0.14);
 }
 body.dark-theme .canvas-pair-section-user {
     background: rgba(74, 111, 165, 0.10);

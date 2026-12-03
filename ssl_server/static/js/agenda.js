@@ -441,6 +441,13 @@ document.addEventListener('DOMContentLoaded', () => {
         // Show controls and reset to view mode
         const canvasHeaderControls = canvasHeader.querySelector('.canvas-header-controls');
         canvasHeaderControls.style.visibility = 'visible';
+
+        // Hide the conversation collapse-all / expand-all buttons — this is the
+        // file viewer, not the conversation history, so they would do nothing.
+        if (window.canvasAPI && window.canvasAPI.hideTitleBarControls) {
+            window.canvasAPI.hideTitleBarControls();
+        }
+
         const editBtn = document.getElementById('canvas-edit-btn');
         const saveBtn = document.getElementById('canvas-save-btn');
         const cancelBtn = document.getElementById('canvas-cancel-btn');

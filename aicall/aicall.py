@@ -1754,7 +1754,8 @@ def _build_agent_tool_context(config=None, callback_block='', user_prompt='',
                                                          header="RECENT PROJECT HISTORY"))
                     if GLOBAL_DEBUG_MODE and not _is_whatsapp():
                         print(f"[agent] project_history injected: len={len(raw_history)} "
-                              f"hours={history_hours} blocks={history_limit or 'all'}",
+                              f"hours={history_hours} "
+                              f"blocks={'all' if history_limit is None else history_limit}",
                               file=sys.stderr)
             except Exception as e:
                 if GLOBAL_DEBUG_MODE and not _is_whatsapp():
@@ -2767,8 +2768,9 @@ def _history_limit_from_env():
     Read LOS_HISTORY_LIMIT — the AI window's "hist:" control.
 
     Returns the number of conversation blocks (prompt + response) to inject,
-    or None for "all" (the label-aware full window).  Unset/invalid values
-    mean "all" so non-UI callers keep the previous behaviour.
+    0 for "no history at all" (a clean context), or None for "all" (the
+    label-aware full window).  Unset/invalid/negative values mean "all" so
+    non-UI callers keep the previous behaviour.
     """
     raw = (os.getenv('LOS_HISTORY_LIMIT') or '').strip().lower()
     if not raw or raw == 'all':
@@ -2777,7 +2779,9 @@ def _history_limit_from_env():
         blocks = int(raw)
     except ValueError:
         return None
-    return blocks if blocks > 0 else None
+    if blocks < 0:
+        return None
+    return blocks
 
 
 def load_project_history(history_file, current_label, hours=None, max_blocks=None):
@@ -2802,7 +2806,8 @@ def load_project_history(history_file, current_label, hours=None, max_blocks=Non
       - When provided, only the last N conversation blocks are kept.  A block
         is one user prompt plus the assistant response(s) that follow it;
         blocks start at user messages.  This is the AI window's "hist:"
-        control ("all" → None → no limit).
+        control ("all" → None → no limit, "0" → no history at all, i.e. a
+        clean context).
 
     The trailing user message is always dropped: ai.js pre-saves the current
     prompt to history.json just before launching the stream, so the final user
@@ -2816,6 +2821,21 @@ def load_project_history(history_file, current_label, hours=None, max_blocks=Non
     Leading orphan assistant messages are skipped so the sequence always
     begins with a user turn (required by most LLM APIs).
     """
+    # ── Normalise the optional block limit up-front ────────────────────────
+    # None / 'all'  → no limit (the label-aware window below decides the start)
+    # 0             → no history at all — the AI window's "hist: 0" option, a
+    #                 clean context.  Short-circuit before touching the file.
+    # N > 0         → keep only the last N conversation blocks
+    if max_blocks is not None:
+        try:
+            max_blocks = int(max_blocks)
+        except (ValueError, TypeError):
+            max_blocks = None
+    if max_blocks is not None and max_blocks < 0:
+        max_blocks = None
+    if max_blocks == 0:
+        return []
+
     if not history_file or not os.path.exists(history_file):
         return []
 
@@ -2887,11 +2907,8 @@ def load_project_history(history_file, current_label, hours=None, max_blocks=Non
     # ── Optional conversation-block limit (AI window's "hist:" control) ────
     # Keep only the last N blocks.  Blocks start at user messages, so slice
     # from the Nth-from-last user turn and keep everything that follows.
-    if max_blocks is not None:
-        try:
-            max_blocks = int(max_blocks)
-        except (ValueError, TypeError):
-            max_blocks = None
+    # (max_blocks was normalised at the top of this function; 0 already
+    # returned an empty list there.)
     if max_blocks is not None and max_blocks > 0:
         user_positions = [i for i, e in enumerate(relevant) if e['role'] == 'user']
         if len(user_positions) > max_blocks:
@@ -3013,7 +3030,8 @@ def main():
         if prior_messages:
             print(color(f"[history] {len(prior_messages)} prior message(s) injected from {history_file}"
                         f" (context={context_mode}, hours={history_hours}, "
-                        f"blocks={history_limit or 'all'})", 'cyan'), file=sys.stderr)
+                        f"blocks={'all' if history_limit is None else history_limit})",
+                        'cyan'), file=sys.stderr)
         else:
             print(color(f"[history] No prior messages to inject (file={history_file or 'not set'}, context={context_mode})", 'dim'), file=sys.stderr)
 

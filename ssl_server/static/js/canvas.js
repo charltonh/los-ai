@@ -17,6 +17,8 @@
     // Track the task the STREAM belongs to (may differ from currentTaskId if user switches tasks)
     let streamTaskId = null;
     let streamEntityPath = '';
+    // Label shown in the title bar while the stream runs (e.g. "🦞 hermes")
+    let streamLabel = '';
     let canvasMode = 'empty'; // 'empty' | 'history' | 'streaming'
     // Block to flash-highlight after the next render: {messageId, jobId}
     let pendingHighlight = null;
@@ -36,14 +38,38 @@
     // animation on .canvas-pair-highlight)
     const HIGHLIGHT_MS = 3600;
 
+    // How long the green check confirms that a flag was cleared before the
+    // role icon returns to the blue person.
+    const FLAG_CONFIRM_MS = 3000;
+
     // --- DOM ---
     const canvasWindow  = document.getElementById('additional-window');
     const canvasTitle   = document.getElementById('canvas-title');
     const canvasContent = canvasWindow ? canvasWindow.querySelector('.window-content') : null;
 
-    // Replace the static placeholder with our managed content
+    // Replace the static placeholder with our managed content — once only.
+    // Returns true when the markup had to be rebuilt (another view, e.g. the
+    // agenda.js file viewer, had replaced .window-content).
     function initCanvas() {
-        if (!canvasContent) return;
+        if (!canvasContent) return false;
+
+        // loadTask() runs on every task/entity switch. Rebuilding the markup on
+        // each call would destroy the rendered conversation (and the expanded
+        // blocks) even when there is nothing new to load — e.g. re-selecting the
+        // task that is already on screen.
+        let rebuilt = false;
+        if (!document.getElementById('canvas-body')) {
+            buildCanvasMarkup();
+            bindHistoryEvents();
+            rebuilt = true;
+        }
+
+        // Title-bar collapse-all / expand-all buttons
+        bindTitleBarControls();
+        return rebuilt;
+    }
+
+    function buildCanvasMarkup() {
         canvasContent.innerHTML = `
             <div id="canvas-body" class="canvas-body">
                 <div id="canvas-empty-state" class="canvas-empty">
@@ -61,11 +87,23 @@
                 </div>
             </div>
         `;
+    }
 
-        // Event delegation for expanding/collapsing pairs + copy/delete buttons
+    // Event delegation for expanding/collapsing pairs + copy/delete buttons
+    function bindHistoryEvents() {
         const histEl = document.getElementById('canvas-history');
         if (histEl) {
             histEl.addEventListener('click', function(e) {
+                // Handle the role icon: flag/unflag the block without
+                // expanding it.
+                const flagIcon = e.target.closest('.canvas-pair-role-icon');
+                if (flagIcon) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    toggleFlag(flagIcon);
+                    return;
+                }
+
                 // Handle copy buttons
                 const copyBtn = e.target.closest('.canvas-copy-btn');
                 if (copyBtn) {
@@ -94,6 +132,17 @@
                 if (isNaN(idx)) return;
                 togglePair(idx);
             });
+
+            // Keyboard access for the role icon (it is focusable and acts as
+            // a button) — Enter/Space must flag, not expand the block.
+            histEl.addEventListener('keydown', function(e) {
+                if (e.key !== 'Enter' && e.key !== ' ') return;
+                const flagIcon = e.target.closest('.canvas-pair-role-icon');
+                if (!flagIcon) return;
+                e.preventDefault();
+                e.stopPropagation();
+                toggleFlag(flagIcon);
+            });
         }
     }
 
@@ -106,9 +155,19 @@
          * flash-highlighted once the history has rendered.
          */
         loadTask: function(taskId, entityPath, opts) {
-            initCanvas();
-            // If same task and streaming, don't interrupt
-            if (activeStreamId && streamTaskId === taskId) return;
+            // A rebuild means another view (the canvas file viewer) had taken
+            // over the window, so the history has to be rendered again below
+            // even for the "already shown" no-op.
+            const rebuilt = initCanvas();
+
+            // Re-selecting the task that is already on screen while its stream
+            // runs is a no-op: don't wipe the expanded blocks or re-fetch.
+            const alreadyShown = currentTaskId === taskId &&
+                                 (entityPath || '') === (currentEntityPath || '');
+            // Switching BACK to a task whose stream is still running must fall
+            // through and reload its history — otherwise the canvas keeps
+            // showing the task we just came from until the response lands.
+            if (activeStreamId && streamTaskId === taskId && alreadyShown && !rebuilt) return;
 
             // DON'T kill an active stream — let it complete and save in the background.
             // The stream uses streamTaskId (independent of currentTaskId).
@@ -124,7 +183,12 @@
             pendingHighlight = normalizeHighlight(opts);
 
             if (!taskId) { showEmpty(); return; }
-            updateCanvasTitle(taskId, false, null, currentEntityPath);
+            // If this task's stream is still running, keep the title's running
+            // indicator (the history is shown below it, stream output stays
+            // buffered in the background).
+            const streamingThisTask = !!(activeStreamId && streamTaskId === taskId);
+            updateCanvasTitle(taskId, streamingThisTask,
+                streamingThisTask ? streamLabel : null, currentEntityPath);
             // Opening a task starts the view at the newest entry.
             pinToBottom = true;
             loadHistory(taskId, entityPath);
@@ -157,8 +221,10 @@
             _streamDoneCallback = (typeof onDone === 'function') ? onDone : null;
 
             const icon = configType === 'agent' ? '🦞' : '🧠';
+            // Kept so switching back to this task re-shows the running indicator
+            streamLabel = label ? `${icon} ${label}` : '';
             // Update title to show streaming — but keep the history visible (don't wipe it)
-            updateCanvasTitle(currentTaskId, true, `${icon} ${label}`, currentEntityPath);
+            updateCanvasTitle(currentTaskId, true, streamLabel, currentEntityPath);
             // Don't call showStream() — history stays visible while the stream runs in background
             connectSSE(streamId, label, configType);
         },
@@ -209,6 +275,12 @@
 
         getCurrentTaskId: function() { return currentTaskId; },
         getCurrentEntityPath: function() { return currentEntityPath; },
+
+        /**
+         * Hide the title-bar collapse/expand buttons. agenda.js calls this when
+         * the canvas switches to the file viewer, where they would do nothing.
+         */
+        hideTitleBarControls: function() { setTitleBarControlsVisible(false); },
 
         /**
          * Strip the leading tool-activity transcript Hermes prints on stdout
@@ -291,6 +363,12 @@
             const toggleArrow  = hasResponse ? `<span class="canvas-pair-arrow">${isExpanded ? '▲' : '▼'}</span>` : '';
             const labelBadge   = label ? `<span class="canvas-label-badge">${escHtml(label)}</span>` : '';
 
+            // The role icon doubles as the flag toggle for this block.
+            const isFlagged = !!(anchorMsg && anchorMsg.flagged);
+            const roleIcon  = isFlagged
+                ? `<span class="canvas-pair-role-icon canvas-pair-role-icon-flagged" role="button" tabindex="0" title="Flagged — click to clear">🚩</span>`
+                : `<span class="canvas-pair-role-icon" role="button" tabindex="0" title="Flag this action item">👤</span>`;
+
             // ── Header (always visible, clickable if there's a response) ──
             // When expanded with a user prompt, show the full prompt in the header
             const deleteBtn = isExpanded
@@ -304,7 +382,7 @@
             html += `
                 <div class="canvas-pair${isExpanded ? ' canvas-pair-expanded' : ''}${idx === highlightIdx ? ' canvas-pair-highlight' : ''}" data-pair-idx="${idx}">
                     <div class="canvas-pair-header${hasResponse ? ' canvas-pair-clickable' : ''}">
-                        <span class="canvas-pair-role-icon">👤</span>
+                        ${roleIcon}
                         ${headerPrompt}
                         ${!isExpanded ? labelBadge : ''}
                         <span class="canvas-pair-time">${escHtml(timeStr)}</span>
@@ -347,6 +425,9 @@
         });
 
         histEl.innerHTML = html;
+
+        // Collapse-all / expand-all availability follows the rendered blocks
+        syncTitleBarButtons();
 
         // If no pairs expanded yet, auto-expand the last one
         if (expandedPairs.size === 0 && pairs.length > 0) {
@@ -430,6 +511,143 @@
         return pairs;
     }
 
+    // Map a rendered pair index back to its position in the flat history
+    // array. Mirrors buildPairs(): a user prompt takes the following assistant
+    // reply with it, orphaned assistant messages stand alone, and other roles
+    // are skipped. Returns {startIdx, count} or null when not found.
+    function locatePairInHistory(idx) {
+        if (!currentHistory) return null;
+        let pairIdx = 0;
+        let i = 0;
+        while (i < currentHistory.length) {
+            const msg = currentHistory[i];
+            if (msg.role === 'user') {
+                const hasAssistant = i + 1 < currentHistory.length &&
+                                     currentHistory[i + 1].role === 'assistant';
+                if (pairIdx === idx) {
+                    return { startIdx: i, count: hasAssistant ? 2 : 1 };
+                }
+                i += hasAssistant ? 2 : 1;
+                pairIdx++;
+            } else if (msg.role === 'assistant') {
+                if (pairIdx === idx) return { startIdx: i, count: 1 };
+                i += 1;
+                pairIdx++;
+            } else {
+                i += 1;
+            }
+        }
+        return null;
+    }
+
+    // Reflect a block's flagged state on its role icon. Clearing a flag shows
+    // a short green check before the icon returns to the blue person; that
+    // transient state is never persisted.
+    function setRoleIconState(iconEl, flagged, opts) {
+        if (!iconEl) return;
+        opts = opts || {};
+
+        if (iconEl._flagConfirmTimer) {
+            clearTimeout(iconEl._flagConfirmTimer);
+            iconEl._flagConfirmTimer = null;
+        }
+
+        iconEl.classList.toggle('canvas-pair-role-icon-flagged', !!flagged);
+        iconEl.classList.remove('canvas-pair-role-icon-confirm');
+
+        if (flagged) {
+            iconEl.textContent = '🚩';
+            iconEl.title = 'Flagged — click to clear';
+            return;
+        }
+
+        if (opts.confirm) {
+            iconEl.textContent = '✅';
+            iconEl.title = 'Flag cleared';
+            iconEl.classList.add('canvas-pair-role-icon-confirm');
+            iconEl._flagConfirmTimer = window.setTimeout(function() {
+                iconEl._flagConfirmTimer = null;
+                // A re-render may have replaced this node; the fresh render
+                // already shows the blue person, so there is nothing to do.
+                if (!iconEl.isConnected) return;
+                iconEl.classList.remove('canvas-pair-role-icon-confirm');
+                iconEl.textContent = '👤';
+                iconEl.title = 'Flag this action item';
+            }, FLAG_CONFIRM_MS);
+            return;
+        }
+
+        iconEl.textContent = '👤';
+        iconEl.title = 'Flag this action item';
+    }
+
+    // Toggle the flag on a block's anchor message. Invoked from the role icon;
+    // the click handler returns before the header toggle so the block never
+    // expands. The marker is stored as `flagged: true` on the history entry.
+    async function toggleFlag(iconEl) {
+        if (!currentHistory || !currentTaskId || !iconEl) return;
+        if (iconEl.dataset.flagBusy === '1') return;
+
+        const pairEl = iconEl.closest('.canvas-pair');
+        if (!pairEl) return;
+        const idx = parseInt(pairEl.dataset.pairIdx, 10);
+        if (isNaN(idx)) return;
+
+        const pairs = buildPairs(currentHistory);
+        if (idx < 0 || idx >= pairs.length) return;
+
+        // A block is anchored by its user prompt, or by the orphaned assistant
+        // reply when there is no prompt.
+        const pair = pairs[idx];
+        const anchorMsg = pair.user || pair.assistant;
+        if (!anchorMsg) return;
+
+        const location = locatePairInHistory(idx);
+        if (!location) return;
+
+        const wasFlagged = !!anchorMsg.flagged;
+        const willFlag = !wasFlagged;
+
+        // Optimistic update: the icon and local history change immediately,
+        // then the server write confirms it.
+        if (willFlag) {
+            anchorMsg.flagged = true;
+        } else {
+            delete anchorMsg.flagged;
+        }
+        setRoleIconState(iconEl, willFlag, { confirm: !willFlag });
+
+        iconEl.dataset.flagBusy = '1';
+        try {
+            const params = new URLSearchParams({ path: currentEntityPath || '' });
+            const resp = await fetch(`/api/project/${encodeURIComponent(currentTaskId)}/history/flag?${params}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    id: anchorMsg.id || null,
+                    index: location.startIdx,
+                    flagged: willFlag
+                })
+            });
+            const data = await resp.json().catch(function() { return {}; });
+            if (!resp.ok || !data.success) {
+                throw new Error(data.error || resp.statusText || 'Server error');
+            }
+        } catch (err) {
+            // Roll the local state and the icon back to what they were.
+            if (wasFlagged) {
+                anchorMsg.flagged = true;
+            } else {
+                delete anchorMsg.flagged;
+            }
+            setRoleIconState(iconEl, wasFlagged, { confirm: false });
+            console.error('[canvas] flag update failed:', err);
+            alert('Failed to update flag: ' + (err.message || 'Server error'));
+        } finally {
+            delete iconEl.dataset.flagBusy;
+        }
+    }
+
     // Toggle expand/collapse of a pair by re-rendering.
     // The view is anchored to the toggled block so expanding/collapsing it never
     // yanks the user down to the bottom of the canvas — with one exception:
@@ -467,6 +685,96 @@
         }
     }
 
+    // --- Title-bar controls (collapse all / expand all) ---
+
+    // Re-render without losing the reader's place: remember where the first
+    // visible block sits on screen and put it back in the same spot. Same
+    // anchoring idea togglePair() uses for a single block.
+    function renderAnchoredToFirstVisible() {
+        const histEl = document.getElementById('canvas-history');
+        let anchorIdx = null;
+        let anchorTop = 0;
+        if (histEl) {
+            const boxTop = histEl.getBoundingClientRect().top;
+            const blocks = histEl.querySelectorAll('.canvas-pair');
+            for (let i = 0; i < blocks.length; i++) {
+                const rect = blocks[i].getBoundingClientRect();
+                if (rect.bottom > boxTop + 1) {
+                    anchorIdx = blocks[i].dataset.pairIdx;
+                    anchorTop = rect.top;
+                    break;
+                }
+            }
+        }
+
+        pinToBottom = false;
+        renderHistory();
+
+        if (histEl && anchorIdx !== null) {
+            const after = histEl.querySelector(`.canvas-pair[data-pair-idx="${anchorIdx}"]`);
+            if (after) histEl.scrollTop += after.getBoundingClientRect().top - anchorTop;
+        }
+    }
+
+    // Collapse every conversation block. Only headers are left afterwards, so
+    // show the compacted list from the top instead of chasing a scroll offset
+    // that no longer points at anything meaningful.
+    function collapseAllPairs() {
+        if (!currentHistory || currentHistory.length === 0) return;
+        if (expandedPairs.size === 0) return;   // nothing open — nothing to do
+        expandedPairs.clear();
+        pinToBottom = false;
+        renderHistory();
+        const histEl = document.getElementById('canvas-history');
+        if (histEl) histEl.scrollTop = 0;
+    }
+
+    // Expand every block that actually has a response to reveal — pending
+    // prompts stay collapsed, exactly like the per-block toggle affordance.
+    function expandAllPairs() {
+        if (!currentHistory || currentHistory.length === 0) return;
+        let changed = false;
+        buildPairs(currentHistory).forEach(function(pair, idx) {
+            if (pair.assistant && !expandedPairs.has(idx)) {
+                expandedPairs.add(idx);
+                changed = true;
+            }
+        });
+        if (!changed) return;
+        renderAnchoredToFirstVisible();
+    }
+
+    // The collapse-all / expand-all buttons only exist while the canvas shows
+    // conversation blocks: hidden on an empty canvas and while the canvas file
+    // viewer (agenda.js) has a file open, where they would have nothing to act on.
+    function syncTitleBarButtons() {
+        const hasBlocks = !!(currentHistory && currentHistory.length > 0 &&
+                             buildPairs(currentHistory).length > 0);
+        setTitleBarControlsVisible(hasBlocks);
+    }
+
+    function setTitleBarControlsVisible(visible) {
+        const boxes = document.querySelectorAll('#additional-window .canvas-title-controls');
+        for (let i = 0; i < boxes.length; i++) {
+            boxes[i].classList.toggle('canvas-title-controls-visible', !!visible);
+        }
+    }
+
+    // initCanvas() can run repeatedly, so only bind each handler once.
+    function bindTitleBarControls() {
+        const collapseBtn = document.getElementById('canvas-collapse-all-btn');
+        if (collapseBtn && !collapseBtn.dataset.controlsBound) {
+            collapseBtn.dataset.controlsBound = '1';
+            collapseBtn.addEventListener('click', collapseAllPairs);
+        }
+        const expandBtn = document.getElementById('canvas-expand-all-btn');
+        if (expandBtn && !expandBtn.dataset.controlsBound) {
+            expandBtn.dataset.controlsBound = '1';
+            expandBtn.addEventListener('click', expandAllPairs);
+        }
+        syncTitleBarButtons();
+    }
+
     // Delete a conversation pair from history after confirmation
     async function handleDelete(btn) {
         const idx = parseInt(btn.dataset.deleteIdx, 10);
@@ -484,44 +792,13 @@
         }
 
         // Compute the start index and count in the flat history array
-        let startIdx = 0;
-        let count = 0;
-        let pairIdx = 0;
-        let i = 0;
-        while (i < currentHistory.length) {
-            const msg = currentHistory[i];
-            if (msg.role === 'user') {
-                if (pairIdx === idx) {
-                    startIdx = i;
-                    count = 1;
-                    if (i + 1 < currentHistory.length && currentHistory[i + 1].role === 'assistant') {
-                        count = 2;
-                    }
-                    break;
-                }
-                if (i + 1 < currentHistory.length && currentHistory[i + 1].role === 'assistant') {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                pairIdx++;
-            } else if (msg.role === 'assistant') {
-                if (pairIdx === idx) {
-                    startIdx = i;
-                    count = 1;
-                    break;
-                }
-                i += 1;
-                pairIdx++;
-            } else {
-                i += 1;
-            }
-        }
-
-        if (count === 0) {
+        const location = locatePairInHistory(idx);
+        if (!location) {
             console.warn('[canvas] Could not locate pair in flat history');
             return;
         }
+        const startIdx = location.startIdx;
+        const count = location.count;
 
         try {
             const params = new URLSearchParams({ path: currentEntityPath || '' });
@@ -708,6 +985,7 @@
             const doneForPath   = streamEntityPath;
             streamTaskId    = null;
             streamEntityPath = '';
+            streamLabel     = '';
 
             console.log('[canvas] stream done | rc=', returncode,
                 '| bufLen=', streamOutputBuffer.length,
@@ -744,6 +1022,7 @@
             es.close();
             activeEventSource = null;
             activeStreamId = null;
+            streamLabel = '';
         });
 
         es.onerror = function() {
@@ -759,6 +1038,7 @@
                 activeStreamId = null;
                 streamTaskId = null;
                 streamEntityPath = '';
+                streamLabel = '';
 
                 if (hadOutput) {
                     // Fire callback (or CustomEvent fallback) with buffered output
@@ -788,6 +1068,7 @@
     function stopStream() {
         if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
         activeStreamId = null;
+        streamLabel = '';
     }
 
     // --- Mode Switching ---
@@ -797,6 +1078,7 @@
         el('canvas-history',      'none');
         el('canvas-stream',       'none');
         hideCanvasHeaderControls();
+        syncTitleBarButtons();
     }
 
     function showHistoryMode() {

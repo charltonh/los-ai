@@ -477,10 +477,11 @@
                         </h2>
 
                         <div class="ai-controls">
-                            <label class="ai-history-toggle" title="How many conversation blocks (prompt + response) to include in the AI context">
+                            <label class="ai-history-toggle" title="How many conversation blocks (prompt + response) to include in the AI context (0 = clean context)">
                                 <span class="ai-history-label">History:</span>
                                 <select id="ai-history-limit" class="ai-history-select">
                                     <option value="all" selected>all</option>
+                                    <option value="0">0</option>
                                     <option value="1">1</option>
                                     <option value="2">2</option>
                                     <option value="3">3</option>
@@ -515,6 +516,16 @@
             <!-- Window 3: Canvas (for higher resolutions) -->
             <section class="window" id="additional-window">
                 <div class="window-header">
+                    <!-- Collapse every conversation block (left edge of the title bar).
+                         canvas.js only shows these while the canvas displays
+                         conversation blocks. -->
+                    <div class="canvas-title-controls">
+                        <button id="canvas-collapse-all-btn" class="canvas-btn canvas-icon-btn"
+                                title="Collapse all conversation blocks"
+                                aria-label="Collapse all conversation blocks">
+                            <i class="fas fa-compress"></i>
+                        </button>
+                    </div>
                     <span class="canvas-title" id="canvas-title"><i class="fas fa-file-alt"></i> Canvas</span>
                     <div class="canvas-header-controls" style="visibility: hidden;">
                         <button id="canvas-edit-btn" class="canvas-btn">
@@ -525,6 +536,14 @@
                         </button>
                         <button id="canvas-cancel-btn" class="canvas-btn" style="display: none;">
                             <i class="fas fa-times"></i> Cancel
+                        </button>
+                    </div>
+                    <!-- Expand every conversation block (right edge of the title bar) -->
+                    <div class="canvas-title-controls">
+                        <button id="canvas-expand-all-btn" class="canvas-btn canvas-icon-btn"
+                                title="Expand all conversation blocks"
+                                aria-label="Expand all conversation blocks">
+                            <i class="fas fa-expand"></i>
                         </button>
                     </div>
                 </div>
@@ -540,7 +559,11 @@
     <div id="event-modal" class="modal">
         <div class="modal-content">
             <span class="close-modal">&times;</span>
-            <h2>Event Details</h2>
+            <h2 id="event-modal-title">
+                <span id="event-modal-title-text">Create Task in</span>
+                <!-- Target entity / sub-entity, populated from the agenda tree -->
+                <select id="event-entity-path" title="Entity / sub-entity this task belongs to"></select>
+            </h2>
             <form id="event-form">
                 <div class="form-group">
                     <label for="event-title">Title</label>

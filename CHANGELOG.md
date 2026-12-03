@@ -1,6 +1,14 @@
 
 # Changelog
 
+## [1.0.6] - 2026-12-02
+### Added
+- Conversation-block headers: the role icon is now clickable to flag an entry as an action item (stored as a `flagged` field in `history.json`); clicking again clears the flag with a temporary green check
+- Added subentity dropdown to the creation of new items
+### Fixed
+- Canvas now reloads a task's conversation history when switching back to it while its AI response is still streaming
+
+
 ## [1.0.5] - 2026-11-26
 ### Added
 - Conversation History dropdown

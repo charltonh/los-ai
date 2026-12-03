@@ -12,12 +12,17 @@ const eventEndInput = document.getElementById('event-end');
 const eventColorInput = document.getElementById('event-color');
 const eventDescriptionInput = document.getElementById('event-description');
 const eventIdInput = document.getElementById('event-id');
+const eventModalTitleText = document.getElementById('event-modal-title-text');
+const eventEntitySelect = document.getElementById('event-entity-path');
 const deleteEventBtn = document.getElementById('delete-event');
 const closeModalBtns = document.querySelectorAll('.close-modal, .cancel-btn');
 
 // Calendar instance
 let calendar;
 let currentCalendarPath = ''; // Store the path for the current calendar view
+
+// Entity where the event currently open in the edit dialog lives (null when creating)
+let editingEventEntityPath = null;
 
 // State for double-click detection
 let lastClickTime = 0;
@@ -367,9 +372,17 @@ function handleNewEvent(date) { // Accepts a Date object
         resetEventForm();
         eventStartInput.value = formatDateTimeForInput(startDate);
         eventEndInput.value = formatDateTimeForInput(endDate);
-        
+
+        // New tasks default to whichever entity is selected in the agenda
+        // sidebar; the dropdown lets the user pick any entity / sub-entity.
+        populateEventEntitySelect(getSelectedEntityPath());
+        if (eventEntitySelect) {
+            eventEntitySelect.disabled = false;
+            eventEntitySelect.title = 'Entity / sub-entity to create this task in';
+        }
+
         // Show modal
-        showEventModal('Create Event');
+        showEventModal('Create Task in');
     } catch (e) {
         console.error("Error setting up event form:", e);
     }
@@ -377,16 +390,37 @@ function handleNewEvent(date) { // Accepts a Date object
 
 // Handle editing an event (called on event double-click)
 function handleEditEvent(event) { // Accepts a FullCalendar Event object
+    const ep = event.extendedProps || {};
+    // Use the per-event entity path stamped by the API; fall back to current view path
+    const eventEntityPath = (ep.entity_rel_path !== undefined && ep.entity_rel_path !== null)
+        ? ep.entity_rel_path
+        : currentCalendarPath;
+
     // Populate event modal form with event data
     eventTitleInput.value = event.title;
     eventStartInput.value = formatDateTimeForInput(event.start);
     eventEndInput.value = formatDateTimeForInput(event.end || event.start);
     eventColorInput.value = event.backgroundColor || '#3788d8';
-    eventDescriptionInput.value = event.extendedProps.description || '';
+    eventDescriptionInput.value = ep.description || '';
     eventIdInput.value = event.id;
-    
+
+    // Remember where this event lives so the save handler can keep it there
+    // (or move it when the user picks another entity).
+    editingEventEntityPath = eventEntityPath;
+
+    // Show event's current entity in the "Edit Task : <entity>" dropdown.
+    populateEventEntitySelect(eventEntityPath);
+    const isCronEvent = ep.source === 'cron';
+    if (eventEntitySelect) {
+        // Cron occurrences are virtual — they belong to the entity that defines them.
+        eventEntitySelect.disabled = isCronEvent;
+        eventEntitySelect.title = isCronEvent
+            ? 'Cron occurrences stay in the entity that defines them'
+            : 'Entity / sub-entity this task belongs to';
+    }
+
     // Show event modal with delete button
-    showEventModal('Edit Event');
+    showEventModal('Edit Task :');
     deleteEventBtn.style.display = 'block';
 
     // Also load this event into the main task editor
@@ -488,7 +522,11 @@ function handleEventResize(info) {
 // Event form was submitted
 async function handleEventSubmit(e) {
     e.preventDefault();
-    
+
+    // Entity / sub-entity picked in the modal title (defaults to the event's
+    // current entity when editing, or the selected entity when creating).
+    const targetEntityPath = eventEntitySelect ? eventEntitySelect.value : currentCalendarPath;
+
     // Collect form data
     const eventData = {
         title: eventTitleInput.value,
@@ -507,15 +545,60 @@ async function handleEventSubmit(e) {
         }
     };
     
+    // Set when the task was relocated, so the Task Editor can be re-bound
+    let movedToEntityPath = null;
+
     try {
         if (eventIdInput.value) {
             // Update existing event
             eventData.id = eventIdInput.value;
-            await updateEvent(eventData);
+            if (editingEventEntityPath !== null && targetEntityPath !== editingEventEntityPath) {
+                // The user picked a different entity → use the shared move API,
+                // which relocates the item *and* its data/project/<id> directory
+                // (notes, AI history, attachments) to the new entity.
+                const moveResponse = await fetch('/api/item/move', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        type               : 'calendar',
+                        id                 : eventData.id,
+                        source_entity_path : editingEventEntityPath,
+                        target_entity_path : targetEntityPath,
+                    })
+                });
+
+                if (moveResponse.ok) {
+                    // The move relocates the stored event, so apply the edits
+                    // made in this dialog to the moved copy.
+                    await updateEvent(eventData, targetEntityPath);
+                    movedToEntityPath = targetEntityPath;
+                } else {
+                    const moveError = await moveResponse.json().catch(() => ({}));
+                    if (moveResponse.status === 404) {
+                        // Event not found under that path (stale entity path) →
+                        // fall back to the old copy-then-delete move.
+                        await createEvent(eventData, targetEntityPath);
+                        try {
+                            await deleteEvent(eventData.id, editingEventEntityPath);
+                        } catch (deleteError) {
+                            console.warn('Task saved to the new entity, but the old copy could not be removed:', deleteError);
+                        }
+                        movedToEntityPath = targetEntityPath;
+                    } else {
+                        // 409 = data/project/<id> already exists in the target
+                        // entity; nothing was moved, so just surface the reason.
+                        throw new Error(moveError.error || `Move failed (HTTP ${moveResponse.status})`);
+                    }
+                }
+            } else {
+                await updateEvent(eventData, targetEntityPath);
+            }
         } else {
-            // Create new event
+            // Create new event in the chosen entity / sub-entity
             eventData.id = generateEventId(eventData.start);
-            await createEvent(eventData);
+            await createEvent(eventData, targetEntityPath);
         }
         
         // Close modal and refresh calendar
@@ -526,10 +609,30 @@ async function handleEventSubmit(e) {
         lastClickTime = 0;
         lastClickTarget = null;
         calendar.refetchEvents();
+
+        // Keep the Task Editor pointing at the new entity (and the moved notes),
+        // otherwise a later editor save would write the task back to the old one.
+        if (movedToEntityPath !== null && typeof loadCalendarEventForEditor === 'function') {
+            loadCalendarEventForEditor({
+                id: eventData.id,
+                title: eventData.title,
+                start: eventData.start,
+                end: eventData.end,
+                allDay: false,
+                backgroundColor: eventData.backgroundColor,
+                borderColor: eventData.borderColor,
+                extendedProps: Object.assign({}, eventData.extendedProps, {
+                    entity_rel_path: movedToEntityPath
+                }),
+                entityPath: movedToEntityPath
+            });
+        }
         
     } catch (error) {
         console.error('Error saving event:', error);
-        alert('Failed to save event. Please try again.');
+        alert(error && error.message
+            ? `Failed to save event: ${error.message}`
+            : 'Failed to save event. Please try again.');
     }
 }
 
@@ -538,10 +641,13 @@ async function handleEventDelete() {
     const eventId = eventIdInput.value;
     
     if (!eventId) return;
+
+    // Delete from the entity shown in the modal (the one the task lives in)
+    const targetEntityPath = eventEntitySelect ? eventEntitySelect.value : currentCalendarPath;
     
     if (confirm('Are you sure you want to delete this event?')) {
         try {
-            await deleteEvent(eventId);
+            await deleteEvent(eventId, targetEntityPath);
             
             // Close modal and refresh calendar
             eventModal.classList.remove('visible');
@@ -559,9 +665,11 @@ async function handleEventDelete() {
 }
 
 // API Functions
-async function createEvent(eventData) {
-    // Include the current path in the request
-    const apiUrl = `/api/calendar?path=${encodeURIComponent(currentCalendarPath)}`;
+async function createEvent(eventData, entityPath) {
+    // Save the event into the entity / sub-entity chosen in the modal
+    // (falls back to the entity currently displayed in the calendar).
+    const pathToUse = (entityPath !== undefined && entityPath !== null) ? entityPath : currentCalendarPath;
+    const apiUrl = `/api/calendar?path=${encodeURIComponent(pathToUse)}`;
     const response = await fetch(apiUrl, {
         method: 'POST',
         headers: {
@@ -597,9 +705,10 @@ async function updateEvent(eventData, entityPath) {
     return response.json();
 }
 
-async function deleteEvent(eventId) {
-    // Include the current path in the request
-    const apiUrl = `/api/calendar/${eventId}?path=${encodeURIComponent(currentCalendarPath)}`;
+async function deleteEvent(eventId, entityPath) {
+    // Delete from the event's own entity (falls back to the current view path)
+    const pathToUse = (entityPath !== undefined && entityPath !== null) ? entityPath : currentCalendarPath;
+    const apiUrl = `/api/calendar/${eventId}?path=${encodeURIComponent(pathToUse)}`;
     const response = await fetch(apiUrl, {
         method: 'DELETE'
     });
@@ -619,10 +728,9 @@ function showEventModal(title) {
         return;
     }
 
-    // Update modal title
-    const modalTitle = eventModal.querySelector('h2');
-    if (modalTitle) {
-        modalTitle.textContent = title;
+    // Update the modal title text ("Create Task in <entity dropdown>")
+    if (eventModalTitleText) {
+        eventModalTitleText.textContent = title;
     }
 
     // Show/hide delete button
@@ -640,6 +748,127 @@ function resetEventForm() {
     eventForm.reset();
     eventIdInput.value = '';
     eventColorInput.value = '#3788d8';
+    editingEventEntityPath = null;
+}
+
+/**
+ * The entity currently selected in the agenda sidebar (root = '').
+ * Falls back to the path of the calendar view when the sidebar isn't ready.
+ */
+function getSelectedEntityPath() {
+    if (typeof window.getCurrentEntityPath === 'function') {
+        const path = window.getCurrentEntityPath();
+        if (typeof path === 'string') return path;
+    }
+    return currentCalendarPath || '';
+}
+
+/**
+ * Collect every entity / sub-entity path, in the order the agenda tree shows
+ * them (depth-first: money, money/invest, money/hunt, ...).
+ *
+ * The tree is read straight from the rendered sidebar, so the list always
+ * matches the entities the user actually sees. Returns [] when the tree hasn't
+ * been rendered yet.
+ */
+function getEntityOptionsFromTree() {
+    const treeContainer = document.getElementById('agenda-tree');
+    if (!treeContainer) return [];
+
+    const options = [];
+    treeContainer.querySelectorAll('li.entity-node[data-path]').forEach(li => {
+        const path = li.dataset.path || '';
+        // The node's own label (the root node is labelled with the username)
+        const nameSpan = li.querySelector('.entity-node-content span');
+        const label = path || (nameSpan ? nameSpan.textContent : '') || 'root';
+        options.push({ path: path, label: label });
+    });
+    return options;
+}
+
+/**
+ * Fallback: ask the API for the full entity tree when the sidebar tree isn't
+ * available yet, and flatten it in the same depth-first order.
+ */
+async function fetchEntityOptionsFromApi() {
+    try {
+        const response = await fetch('/api/agenda/tree');
+        if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+        }
+        const treeData = await response.json();
+        const options = [];
+
+        (function walk(nodes) {
+            (nodes || []).forEach(node => {
+                options.push({ path: node.path || '', label: node.path || node.name || 'root' });
+                if (node.children && node.children.length > 0) {
+                    walk(node.children);
+                }
+            });
+        })(treeData);
+
+        return options;
+    } catch (error) {
+        console.error('Error fetching entity tree for the task modal:', error);
+        return [];
+    }
+}
+
+/**
+ * Fill the "Create/Edit Task in <entity>" dropdown.
+ * `selectedPath` stays selected even if it isn't part of the tree list.
+ */
+function renderEventEntityOptions(options, selectedPath) {
+    if (!eventEntitySelect) return;
+
+    const chosen = (selectedPath !== undefined && selectedPath !== null) ? selectedPath : '';
+    const seen = new Set();
+
+    eventEntitySelect.innerHTML = '';
+    (options || []).forEach(opt => {
+        if (!opt || typeof opt.path !== 'string' || seen.has(opt.path)) return;
+        seen.add(opt.path);
+        const optionEl = document.createElement('option');
+        optionEl.value = opt.path;
+        optionEl.textContent = opt.label || opt.path || 'root';
+        eventEntitySelect.appendChild(optionEl);
+    });
+
+    if (!seen.has(chosen)) {
+        const optionEl = document.createElement('option');
+        optionEl.value = chosen;
+        optionEl.textContent = chosen || 'root';
+        eventEntitySelect.appendChild(optionEl);
+    }
+
+    eventEntitySelect.value = chosen;
+}
+
+/**
+ * Populate the entity dropdown, defaulting to `selectedPath` (or the entity
+ * that was just picked, so a manual choice isn't lost on a refresh).
+ */
+function populateEventEntitySelect(selectedPath) {
+    if (!eventEntitySelect) return;
+
+    const chosen = (selectedPath !== undefined && selectedPath !== null)
+        ? selectedPath
+        : eventEntitySelect.value;
+
+    const treeOptions = getEntityOptionsFromTree();
+    if (treeOptions.length > 0) {
+        renderEventEntityOptions(treeOptions, chosen);
+        return;
+    }
+
+    // Sidebar tree not rendered (yet): show the requested entity only, then
+    // load the full list in the background.
+    renderEventEntityOptions([{ path: chosen, label: chosen || 'root' }], chosen);
+    fetchEntityOptionsFromApi().then(options => {
+        if (options.length === 0) return;
+        renderEventEntityOptions(options, eventEntitySelect.value);
+    });
 }
 
 // Function to reload calendar data for a specific path
