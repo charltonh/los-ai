@@ -324,6 +324,10 @@ class WhatsAppAutomation:
         self.driver_lock = threading.RLock()
         self.last_error = None          # last startup failure, surfaced in the UI
         self._last_recovery_attempt = 0  # rate-limit automatic driver recovery
+        self._last_empty_dom_dump = 0   # rate-limit empty-sidebar diagnostics
+        self.last_loop_at = 0           # last monitor loop tick (epoch)
+        self.poll_count = 0             # completed sidebar scans
+        self.last_row_error = None      # last swallowed per-row scan error
 
 
         # Ensure session directory exists
@@ -478,72 +482,126 @@ class WhatsAppAutomation:
             print("Initial page load timed out, but proceeding...")
 
     def is_logged_in(self):
-        """Thread-safe check for login status"""
+        """Thread-safe check for login status.
+
+        Fails closed: if the lock cannot be taken or the page state cannot be
+        determined we report *not* logged in rather than trusting the last
+        cached value.  (A stale True kept /qr showing "CONNECTED" long after
+        the browser had been sent back to the login screen.)
+        """
         if not self.driver_lock.acquire(timeout=10):
-            return self.is_authenticated
+            return False
         try:
             return self._check_login_status()
         finally:
             self.driver_lock.release()
 
+    # Elements that only exist on the logged-in WhatsApp Web UI.
+    _LOGGED_IN_XPATHS = (
+        "//div[@id='side']",       # Sidebar
+        "//div[@id='pane-side']",  # Chat list pane
+    )
+    # Elements that only exist on the logged-out / QR login screen.
+    _LOGGED_OUT_XPATHS = (
+        "//canvas[@aria-label='Scan me!']",
+        "//div[@data-ref]//canvas",
+    )
+    # Ordered candidates for the login QR canvas across WhatsApp Web builds.
+    _QR_XPATHS = (
+        "//canvas[@aria-label='Scan me!']",
+        "//div[@data-ref]//canvas",
+        "//canvas",
+    )
+
+    def _mark_logged_out(self, reason="logged out"):
+        """Record and announce a logged-out transition (idempotent)."""
+        if self.is_authenticated:
+            print(f"Logged out ({reason})")
+        self.is_authenticated = False
+        return False
+
     def _check_login_status(self):
-        """Internal check without lock acquisition"""
-        if not self.driver: 
+        """Internal check without lock acquisition.  Fails closed."""
+        if not self.driver:
             return False
-        
+
         try:
             self.driver.implicitly_wait(0)
-            
-            # Check for visible QR code (means not logged in)
             try:
-                qr = self.driver.find_element(By.XPATH, "//canvas[@aria-label='Scan me!']")
-                if qr.is_displayed():
-                    if self.is_authenticated:
-                        print("Logged out (QR visible)")
-                    self.is_authenticated = False
-                    return False
-            except:
-                pass
+                current_url = (self.driver.current_url or "").lower()
+                try:
+                    # WhatsApp marks the login screen with an <html id=...>
+                    html_id = self.driver.execute_script(
+                        "return document.documentElement ? "
+                        "(document.documentElement.id || '') : '';") or ""
+                except Exception:
+                    html_id = ""
 
-            # Check for main WhatsApp UI elements
-            login_indicators = [
-                "//div[@id='side']",  # Sidebar
-                "//div[@id='pane-side']",  # Chat list pane
-            ]
-            
-            for sel in login_indicators:
-                if self.driver.find_elements(By.XPATH, sel):
-                    if not self.is_authenticated:
-                        print(f"Logged in!")
-                        self.is_authenticated = True
-                    return True
+                # Unambiguous logged-out signals: the login route or the
+                # page's own "whatsapp-web-logged-out" marker.  These catch
+                # the login screen even if the QR markup changes.
+                if ("/login" in current_url
+                        or str(html_id).lower() == "whatsapp-web-logged-out"):
+                    return self._mark_logged_out("login page")
 
-            return self.is_authenticated
-        except:
-            return self.is_authenticated
-        finally:
-            self.driver.implicitly_wait(5)
+                # The main WhatsApp UI only renders once we are linked.
+                for sel in self._LOGGED_IN_XPATHS:
+                    if self.driver.find_elements(By.XPATH, sel):
+                        if not self.is_authenticated:
+                            print("Logged in!")
+                            self.is_authenticated = True
+                        return True
+
+                # A visible QR code also means we are not linked.
+                for sel in self._LOGGED_OUT_XPATHS:
+                    try:
+                        qr = self.driver.find_element(By.XPATH, sel)
+                        if qr.is_displayed():
+                            return self._mark_logged_out("QR visible")
+                    except Exception:
+                        continue
+
+                # Page is neither clearly logged in nor clearly logged out
+                # (still loading, blank, unknown state): fail closed and clear
+                # any stale cached "authenticated" flag.
+                return self._mark_logged_out("page state unknown")
+            finally:
+                self.driver.implicitly_wait(5)
+        except Exception as e:
+            print(f"Login status check failed: {e}")
+            return False
 
     def get_qr_code_image(self):
-        """Get QR code as base64 image"""
+        """Get QR code as base64 image (None if no QR is on screen)."""
         with self.driver_lock:
             if not self.driver:
                 return None
-            
+
             try:
                 self.driver.implicitly_wait(0)
-                qr = self.driver.find_element(By.XPATH, "//canvas[@aria-label='Scan me!']")
-                if qr.is_displayed():
-                    # Get canvas as base64
-                    canvas_base64 = self.driver.execute_script(
-                        "return arguments[0].toDataURL('image/png').substring(22);", qr
-                    )
-                    return canvas_base64
-            except:
-                pass
+                for sel in self._QR_XPATHS:
+                    try:
+                        candidates = self.driver.find_elements(By.XPATH, sel)
+                    except Exception:
+                        continue
+                    for qr in candidates:
+                        try:
+                            if not qr.is_displayed():
+                                continue
+                            canvas_base64 = self.driver.execute_script(
+                                "return arguments[0].toDataURL ? "
+                                "arguments[0].toDataURL('image/png').substring(22) : null;",
+                                qr
+                            )
+                            if canvas_base64:
+                                return canvas_base64
+                        except Exception:
+                            continue
+            except Exception as e:
+                print(f"Error capturing QR code: {e}")
             finally:
                 self.driver.implicitly_wait(5)
-            
+
             return None
 
     def get_debug_info(self):
@@ -589,6 +647,12 @@ class WhatsAppAutomation:
                     print(f"Using direct URL for phone number: {clean_num}")
                     self.driver.get(f"https://web.whatsapp.com/send?phone={clean_num}")
                     time.sleep(3)  # Wait for chat to load
+                    # When the session has expired WhatsApp redirects /send to
+                    # /login — bail out with the real reason instead of hunting
+                    # for the compose box on the login screen.
+                    if "/login" in (self.driver.current_url or "").lower():
+                        self._mark_logged_out("login redirect")
+                        return {"error": "Not authenticated (redirected to login)"}
                 else:
                     print(f"Using search for name: {p_str}")
                     chat_opened = False
@@ -630,6 +694,12 @@ class WhatsAppAutomation:
                         print(f"Sidebar ready for searching {p_str}")
                     except Exception as e:
                         print(f"Warning: sidebar preparation failed: {e}")
+
+                    # Loading web.whatsapp.com while logged out redirects to the
+                    # login page; stop here instead of trying to click a chat.
+                    if "/login" in (self.driver.current_url or "").lower():
+                        self._mark_logged_out("login redirect")
+                        return {"error": "Not authenticated (redirected to login)"}
 
                     # Strategy 1: Use Selenium's native WebDriver click via ActionChains.
                     # JS event dispatch (element.click / dispatchEvent) does NOT open
@@ -1014,40 +1084,44 @@ class WhatsAppAutomation:
 
                 total_rows = len(chat_rows)
                 if total_rows == 0:
-                    # Quiet mode - don't spam logs with routine polling
-                    pass
-                    try:
-                        snippet = (self.driver.page_source or "")[:2000]
-                        ready_state = self.driver.execute_script("return document.readyState")
-                        current_url = self.driver.current_url
-                        title = self.driver.title
-                        print(f"DOM snapshot (first 2000 chars): {snippet}")
-                        print(f"Diagnostics: readyState={ready_state}, url={current_url}, title={title}")
-                        js_counts = self.driver.execute_script(
-                            "return {"
-                            "listitems: document.querySelectorAll('[role=listitem]').length, "
-                            "rows: document.querySelectorAll('[role=row]').length, "
-                            "treeitems: document.querySelectorAll('[role=treeitem]').length, "
-                            "grids: document.querySelectorAll('[role=grid]').length, "
-                            "articles: document.querySelectorAll('article').length, "
-                            "paneSide: document.querySelectorAll('#pane-side').length, "
-                            "side: document.querySelectorAll('#side').length, "
-                            "iframes: document.querySelectorAll('iframe').length, "
-                            "chatCells: document.querySelectorAll('[data-testid*=chat], [data-testid*=cell]').length"
-                            "};"
-                        )
-                        print(f"JS counts: {js_counts}")
+                    # No chat rows: either still loading or an unexpected page.
+                    # Dump DOM diagnostics at most once every 5 minutes so a
+                    # stuck page cannot flood the log (this used to write ~4
+                    # lines every 10 seconds for days).
+                    if time.time() - self._last_empty_dom_dump >= 300:
+                        self._last_empty_dom_dump = time.time()
                         try:
-                            pane_children = self.driver.execute_script(
-                                "const el=document.querySelector('#pane-side');"
-                                "if(!el) return [];"
-                                "return Array.from(el.children).map(c=>c.tagName+':'+(c.getAttribute('role')||'')+':'+(c.getAttribute('data-testid')||''));"
+                            snippet = (self.driver.page_source or "")[:2000]
+                            ready_state = self.driver.execute_script("return document.readyState")
+                            current_url = self.driver.current_url
+                            title = self.driver.title
+                            print(f"DOM snapshot (first 2000 chars): {snippet}")
+                            print(f"Diagnostics: readyState={ready_state}, url={current_url}, title={title}")
+                            js_counts = self.driver.execute_script(
+                                "return {"
+                                "listitems: document.querySelectorAll('[role=listitem]').length, "
+                                "rows: document.querySelectorAll('[role=row]').length, "
+                                "treeitems: document.querySelectorAll('[role=treeitem]').length, "
+                                "grids: document.querySelectorAll('[role=grid]').length, "
+                                "articles: document.querySelectorAll('article').length, "
+                                "paneSide: document.querySelectorAll('#pane-side').length, "
+                                "side: document.querySelectorAll('#side').length, "
+                                "iframes: document.querySelectorAll('iframe').length, "
+                                "chatCells: document.querySelectorAll('[data-testid*=chat], [data-testid*=cell]').length"
+                                "};"
                             )
-                            print(f"pane-side children: {pane_children}")
+                            print(f"JS counts: {js_counts}")
+                            try:
+                                pane_children = self.driver.execute_script(
+                                    "const el=document.querySelector('#pane-side');"
+                                    "if(!el) return [];"
+                                    "return Array.from(el.children).map(c=>c.tagName+':'+(c.getAttribute('role')||'')+':'+(c.getAttribute('data-testid')||''));"
+                                )
+                                print(f"pane-side children: {pane_children}")
+                            except Exception:
+                                pass
                         except Exception:
                             pass
-                    except Exception:
-                        pass
                     # JS fallback for dynamic DOM
                     try:
                         js_rows = self.driver.execute_script(
@@ -1138,6 +1212,7 @@ class WhatsAppAutomation:
                 if len(new_msgs) > 0:
                     print(f"Sidebar scan: {total_rows} chat rows (selector: {matched_selector})")
 
+                self.last_row_error = None
                 for chat_row in chat_rows[:30]:
                     try:
                         # Extract contact name
@@ -1245,8 +1320,9 @@ class WhatsAppAutomation:
                                 pass
                             new_msgs.append(msg_entry)
                             print(f"NEW MESSAGE from {contact_name} ({phone_id}): {message_text}")
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        # Remember (don't spam) the last swallowed per-row error
+                        self.last_row_error = repr(e)
 
                 # Only log scan results when there are actually new messages
                 if len(new_msgs) > 0:
@@ -2231,12 +2307,14 @@ class WhatsAppAutomation:
         def monitor():
             last_hb = 0
             while self.monitoring:
+                self.last_loop_at = time.time()
                 try:
                     if time.time() - last_hb > 3600:
                         print(f"Monitor heartbeat ({time.strftime('%H:%M:%S')})")
                         last_hb = time.time()
                     
                     msgs = self.get_new_messages()
+                    self.poll_count += 1
                     for msg in msgs:
                         callback(msg)
                 except Exception as e:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import errno
 import sys
 import json
 import os
@@ -903,6 +904,26 @@ LABEL_TOOL_HIDES = {
     "whatsapp": set(),  # whatsapp tools are already handled by the whatsapp preamble
 }
 
+# Operating rules that constrain how the tools are used.  These live in code
+# rather than in a label's system_prompt so EVERY invocation gets them —
+# including labels that configure no system_prompt (e.g. external agents whose
+# profile keeps its own identity) and persistent agent sessions that only
+# receive the short reminder after priming.
+CORE_SYSTEM_RULES = (
+    "**OPERATING RULES (always apply):**\n"
+    "- Generally do not add any items to the calendar, todo list, or crontab "
+    "without permission or instruction to do so. The tools existing is not "
+    "permission. If an item seems worth adding, propose it and wait for "
+    "approval.\n"
+    "- Flagging: if your final reply contains something the USER still has to "
+    "do (a decision, follow-up, errand, or next step), flag that reply so it "
+    "shows in their flagged list. Use this SPARINGLY — only when the user must "
+    "act; never for answers, FYIs, or work you already completed. To flag, end "
+    "the reply with a final line exactly `[[FLAG]]` (optionally "
+    "`[[FLAG: short note]]`). The marker is removed before the user sees the "
+    "reply; never mention it or explain the flag."
+)
+
 
 def _resolve_prompt_path(path_value, entity_rel_path='', base_dir=None):
     """
@@ -1117,22 +1138,101 @@ def filter_tools_for_context(tools_description, context_mode):
     return tools_description
 
 
+def _strip_entity_comments(text):
+    """
+    Remove whole-line '#' comments from an entity file and tidy blank lines.
+
+    Every entity skeleton ships with authoring notes in identity/goals/omni
+    ("# The following is a description of the identity of this entity.").  The
+    model does not need those lines, so they are stripped before the content
+    reaches a prompt.  Inline '#' is left alone so a rule can contain one.
+    """
+    if not text:
+        return ''
+    kept = []
+    blank = False
+    for line in text.splitlines():
+        if line.lstrip().startswith('#'):
+            continue
+        if line.strip():
+            kept.append(line.rstrip())
+            blank = False
+        elif not blank:
+            kept.append('')
+            blank = True
+    return '\n'.join(kept).strip()
+
+
+def _normalise_entity_rel_path(value):
+    """
+    Normalise an entity path for prompt loading: forward slashes, no leading or
+    trailing slashes, and an absolute '/los/<user>/...' path reduced to its
+    relative form.  Returns '' for the user-root entity.
+    """
+    val = (value or '').strip().replace('\\', '/')
+    base = f"/los/{USERNAME}"
+    if val == base:
+        return ''
+    if val.startswith(base + '/'):
+        val = val[len(base) + 1:]
+    return val.strip('/')
+
+
+def _effective_entity_rel_path(config=None):
+    """
+    Resolve the entity whose identity/omni/goals belong in the prompt.
+
+    Precedence:
+      1. An explicit `entity=none` on the label (see .config) disables the
+         block — the escape hatch for a deliberately public-facing label.
+      2. LOS_ENTITY_REL_PATH from the environment — the ssl_server sets it for
+         every UI-driven call, where '' means the user-root entity.
+      3. The label's `entity=<rel/path>` line in .config — this lets cron, CLI
+         and WhatsApp invocations that never pass through the UI carry the
+         same context.
+      4. '' (the user-root entity).  Root identity/omni/goals are the global
+         agenda rules, so they apply everywhere.
+
+    Returns None only for the explicit `entity=none` opt-out.
+    """
+    if isinstance(config, dict):
+        raw = (config.get('entity') or '').strip().lower()
+        if raw == 'none':
+            return None
+    env_val = os.getenv('LOS_ENTITY_REL_PATH')
+    if env_val is not None:
+        return _normalise_entity_rel_path(env_val)
+    if isinstance(config, dict):
+        cfg_val = _normalise_entity_rel_path(config.get('entity'))
+        if cfg_val:
+            return cfg_val
+    return ''
+
+
 def _load_entity_context_block(entity_rel_path):
     """
-    Build a compact entity-context block (identity/omni/goals) from an entity
-    directory. Returns '' if nothing useful is found.
-    Used when LOS_CONTEXT_MODE == 'entity' (set by the ssl_server when the user
-    selects an entity in the Context dropdown).
+    Build the entity-context block for the ACTIVE entity: its identity, omni
+    (rules) and goals.  No ancestor directories are merged in.
+
+    The files are read fresh every time a system prompt is built, so editing
+    identity/omni/goals takes effect on the next call — nothing is cached.
+
+    The block is included in every mode (Task, Entity, None) and for both
+    LLM and external-agent prompts.  The only way to switch it off is an
+    explicit `entity=none` on the label (see _effective_entity_rel_path).
+    Whole-line comments are stripped (see _strip_entity_comments).
     """
     if entity_rel_path is None:
         return ''
-    base = f"/los/{USERNAME}"
-    abs_path = os.path.normpath(os.path.join(base, entity_rel_path)) if entity_rel_path else base
-    # Sanity: must stay within base
-    if not abs_path.startswith(base):
+
+    base = os.path.normpath(f"/los/{USERNAME}")
+    rel = (entity_rel_path or '').strip().strip('/')
+    abs_path = os.path.normpath(os.path.join(base, rel)) if rel else base
+    # Containment check: '/los/<user>-evil' must not pass as '/los/<user>'.
+    if abs_path != base and not abs_path.startswith(base + os.sep):
         return ''
 
-    loaded = {}
+    fields = []
     for fname, header in (('identity', 'Identity'),
                           ('omni', 'Omni (rules)'),
                           ('goals', 'Goals')):
@@ -1140,21 +1240,21 @@ def _load_entity_context_block(entity_rel_path):
         try:
             if os.path.isfile(fpath):
                 with open(fpath, 'r', encoding='utf-8') as f:
-                    content = f.read().strip()
+                    content = _strip_entity_comments(f.read())
                 if content:
-                    loaded[header] = content
+                    fields.append(f"**{header}:** {content}")
         except OSError:
             pass
 
-    if not loaded:
+    if not fields:
         return ''
 
-    label_path = entity_rel_path if entity_rel_path else USERNAME
-    parts = [f"You are operating as the entity `{label_path}`. Adopt the following identity, rules, and goals for this conversation."]
-    for header, content in loaded.items():
-        parts.append(f"**{header}:** {content}")
-    parts.append("Do not break character unless the user explicitly asks you to switch context.")
-    return "\n\n".join(parts)
+    label_path = rel if rel else USERNAME
+    return (
+        f"**ENTITY CONTEXT — `{label_path}`** (identity, rules and goals, read "
+        f"from the entity files when this prompt was built):\n\n"
+        + "\n".join(fields)
+    )
 
 
 def _render_tools_section(tools_description):
@@ -1191,27 +1291,32 @@ def generate_system_prompt(user_prompt, label, config=None):
 
     Assembly order (most important first):
       1. Role preamble (label-specific if configured; otherwise generic)
-      2. Entity context (only when LOS_CONTEXT_MODE=='entity', from env)
-      3. MCP tools (filtered by context mode + label + hidden tools, compact format)
-      4. Date / filesystem context
-      5. system_prompt from .config (if specified)
-      6. default_prompt from .config (if specified)
-      7. Conversational history (memory context) — skip if LOS_SKIP_MEMORY_CONTEXT=1
-      8. CURRENT TASKS dump — skip if LOS_SKIP_TASKS_DUMP=1
+      2. Entity context — the ACTIVE entity's identity/omni/goals, read fresh
+         from its directory and with comments stripped.  Always included;
+         LOS_CONTEXT_MODE does not gate it.
+      3. Core operating rules (always; see CORE_SYSTEM_RULES)
+      4. MCP tools (filtered by context mode + label + hidden tools, compact format)
+      5. Date / filesystem context
+      6. system_prompt from .config (if specified)
+      7. default_prompt from .config (if specified)
+      8. Conversational history (memory context) — skip if LOS_SKIP_MEMORY_CONTEXT=1
+      9. CURRENT TASKS dump — skip if LOS_SKIP_TASKS_DUMP=1
 
     The user prompt is NOT embedded here -- it is sent as a separate user message.
 
     Env vars (set by ssl_server for UI-driven calls):
-      LOS_CONTEXT_MODE       – 'task' | 'entity' | 'none'
-      LOS_ENTITY_REL_PATH    – entity rel path (used when mode == 'entity')
-      LOS_SKIP_TASKS_DUMP    – '1' → skip section 8
-      LOS_SKIP_MEMORY_CONTEXT– '1' → skip section 7
+      LOS_CONTEXT_MODE       – 'task' | 'entity' | 'none' (selects task context,
+                               tool filtering and the history window; it does
+                               NOT switch the entity block off)
+      LOS_ENTITY_REL_PATH    – entity rel path ('' = user root); falls back to
+                               the label's `entity=` line in .config
+      LOS_SKIP_TASKS_DUMP    – '1' → skip section 9
+      LOS_SKIP_MEMORY_CONTEXT– '1' → skip section 8
     """
     today = date.today()
     today_str = today.strftime("%Y-%m-%d")
 
-    context_mode      = os.getenv('LOS_CONTEXT_MODE', 'task')
-    entity_rel_path   = os.getenv('LOS_ENTITY_REL_PATH', '')
+    entity_rel_path   = _effective_entity_rel_path(config)
     skip_tasks_dump   = os.getenv('LOS_SKIP_TASKS_DUMP') == '1'
     skip_memory_ctx   = os.getenv('LOS_SKIP_MEMORY_CONTEXT') == '1'
 
@@ -1220,38 +1325,40 @@ def generate_system_prompt(user_prompt, label, config=None):
     # ── 1. Role preamble (top priority) ───────────────────────────────
     system_parts.append(_build_role_preamble(label, config, entity_rel_path))
 
-    # ── 2. Entity context (UI-driven 'entity' mode) ──────────────────
-    if context_mode == 'entity':
-        entity_block = _load_entity_context_block(entity_rel_path)
-        if entity_block:
-            system_parts.append(entity_block)
+    # ── 2. Permanent entity context (always) ──────────────────────────
+    entity_block = _load_entity_context_block(entity_rel_path)
+    if entity_block:
+        system_parts.append(entity_block)
 
-    # ── 3. MCP tools (compact, filtered) ──────────────────────────────
+    # ── 3. Core operating rules (always) ──────────────────────────────
+    system_parts.append(CORE_SYSTEM_RULES)
+
+    # ── 4. MCP tools (compact, filtered) ──────────────────────────────
     # Apply context-mode filter first, then label-specific noise filter.
     tools_description = filter_tools_for_context(get_tools_description(),
                                                  os.getenv('LOS_CONTEXT_MODE'))
     tools_description = _filter_tools_for_label(tools_description, label)
     system_parts.append(_render_compact_tools_section(tools_description))
 
-    # ── 4. Date / filesystem context ──────────────────────────────────
+    # ── 5. Date / filesystem context ──────────────────────────────────
     system_parts.append(
         f"Today's date is {today_str}. "
         f"Calendar files are stored at /los/{USERNAME}/data/calendar/YYYY/MMDD format."
     )
 
-    # ── 5. system_prompt from .config ─────────────────────────────────
+    # ── 6. system_prompt from .config ─────────────────────────────────
     sp_content = _load_optional_prompt_file(
         (config or {}).get('system_prompt', ''), entity_rel_path, label='system_prompt')
     if sp_content:
         system_parts.append(sp_content)
 
-    # ── 6. default_prompt from .config ────────────────────────────────
+    # ── 7. default_prompt from .config ────────────────────────────────
     dp_content = _load_optional_prompt_file(
         (config or {}).get('default_prompt', ''), entity_rel_path, label='default_prompt')
     if dp_content:
         system_parts.append(dp_content)
 
-    # ── 7. Conversational history (memory context) ────────────────────
+    # ── 8. Conversational history (memory context) ────────────────────
     # For WhatsApp, scope memory to the sender's phone number so each contact
     # gets their own conversation history.
     memory_phone = None
@@ -1264,7 +1371,7 @@ def generate_system_prompt(user_prompt, label, config=None):
         if memory_context:
             system_parts.append(memory_context)
 
-    # ── 8. CURRENT TASKS dump (heavy — opt-out via env) ───────────────
+    # ── 9. CURRENT TASKS dump (heavy — opt-out via env) ───────────────
     if not skip_tasks_dump:
         tasks = scan_data_directories()
         tasks_text = "\n".join([
@@ -1640,40 +1747,46 @@ def _report_to_inbox(url, token, content, job_id=None, role='assistant',
 # ─── External Agent Dispatch ─────────────────────────────────────────────────
 
 def _build_agent_tool_context(config=None, callback_block='', user_prompt='',
-                              persistent_session=False):
+                              persistent_session=False, max_prompt_bytes=None):
     """
     Build the context block prepended to an external agent's prompt so the agent
     has the SAME prompt ordering as generate_system_prompt() for regular LLMs.
 
     Assembly order (most important first):
       1. Role preamble (label-specific if configured; otherwise generic)
-      2. Entity context (only when LOS_CONTEXT_MODE == 'entity')
-      3. MCP tools (filtered + compact)
-      4. Date / filesystem context
-      5. system_prompt from .config (if specified)
-      6. default_prompt from .config (if specified)
-      7. Conversational history (LOS memory context) — skipped when
-         persistent_session=True (the agent's own session already holds the
-         conversation, so LOS memory recall would be redundant noise) and when
-         LOS_SKIP_MEMORY_CONTEXT=1
-      8. Callback/cron instructions (if callback_block provided)
+      2. Entity context — the ACTIVE entity's identity/omni/goals, read fresh
+         from its directory and with comments stripped.  Always included;
+         LOS_CONTEXT_MODE does not gate it.
+      3. Core operating rules (always; see CORE_SYSTEM_RULES)
+      4. MCP tools (filtered + compact)
+      5. Date / filesystem context
+      6. system_prompt from .config (if specified)
+      7. default_prompt from .config (if specified)
+      8. Conversational history (LOS memory recall + project history), added
+         only as far as the prompt budget allows — oldest turns are dropped
+         first so the entity block and operating rules always survive.  The
+         memory recall is skipped when persistent_session=True (the agent's own
+         session already holds the conversation) and when
+         LOS_SKIP_MEMORY_CONTEXT=1.
+      9. Callback/cron instructions (if callback_block provided)
     Returns a string (may be empty if no tools could be loaded).
     """
     parts = []
 
     # ── 1. Role preamble (top priority) ───────────────────────────────
     label = LINE_LABEL or ''
-    entity_rel_path = os.getenv('LOS_ENTITY_REL_PATH', '')
+    entity_rel_path = _effective_entity_rel_path(config)
     parts.append(_build_role_preamble(label, config, entity_rel_path, for_agent=True))
 
-    # ── 2. Entity context — only in UI-driven 'entity' mode ─────────
-    context_mode = os.getenv('LOS_CONTEXT_MODE', 'task')
-    if context_mode == 'entity':
-        entity_block = _load_entity_context_block(entity_rel_path)
-        if entity_block:
-            parts.append(entity_block)
+    # ── 2. Permanent entity context (always) ──────────────────────────
+    entity_block = _load_entity_context_block(entity_rel_path)
+    if entity_block:
+        parts.append(entity_block)
 
-    # ── 3. MCP tools + JSON call syntax ──────────────────────────────
+    # ── 3. Core operating rules (always) ──────────────────────────────
+    parts.append(CORE_SYSTEM_RULES)
+
+    # ── 4. MCP tools + JSON call syntax ──────────────────────────────
     # Start with the full tool set and apply context-mode filtering (same as
     # the LLM path).  For agents, then strip AGENT_HIDDEN_TOOLS — file_write
     # plus the LOS memory_* functions — unless the label explicitly opts in
@@ -1690,36 +1803,39 @@ def _build_agent_tool_context(config=None, callback_block='', user_prompt='',
     if tools_description:
         parts.append(_render_compact_tools_section(tools_description))
 
-    # ── 4. Date context ───────────────────────────────────────────────
+    # ── 5. Date context ───────────────────────────────────────────────
     today_str = date.today().strftime("%Y-%m-%d")
     parts.append(
         f"Today's date is {today_str}. "
         f"Calendar files are stored at /los/{USERNAME}/data/calendar/YYYY/MMDD format."
     )
 
-    # ── 5. system_prompt from .config ─────────────────────────────────
+    # ── 6. system_prompt from .config ─────────────────────────────────
     sp_content = _load_optional_prompt_file(
         (config or {}).get('system_prompt', ''), entity_rel_path, label='system_prompt')
     if sp_content:
         parts.append(sp_content)
 
-    # ── 6. default_prompt from .config ────────────────────────────────
+    # ── 7. default_prompt from .config ────────────────────────────────
     dp_content = _load_optional_prompt_file(
         (config or {}).get('default_prompt', ''), entity_rel_path, label='default_prompt')
     if dp_content:
         parts.append(dp_content)
 
-    # ── 7. Conversational history (LOS memory context) ────────────────
+    # ── 8. Conversational history (optional — budgeted) ───────────────
     # Agents with a PERSISTENT session (e.g. per-contact WhatsApp chats) get
     # no LOS memory recall: their own session already holds the conversation,
     # and the recall adds redundant (and previously cross-label-polluted)
     # noise to every message. One-shot sessions still get the recall so the
     # agent has some continuity. LOS_SKIP_MEMORY_CONTEXT=1 skips regardless.
+    context_mode = os.getenv('LOS_CONTEXT_MODE', 'task')
     skip_memory_ctx = os.getenv('LOS_SKIP_MEMORY_CONTEXT') == '1' or persistent_session
     has_memory_cfg = bool(config and config.get('memory'))
     if GLOBAL_DEBUG_MODE and not _is_whatsapp():
         print(f"[agent] memory_context check: skip={skip_memory_ctx} "
               f"has_memory_cfg={has_memory_cfg} label={label}", file=sys.stderr)
+
+    memory_context = ""
     if not skip_memory_ctx:
         memory_phone = None
         if _is_whatsapp() and user_prompt:
@@ -1729,39 +1845,74 @@ def _build_agent_tool_context(config=None, callback_block='', user_prompt='',
         memory_context = get_memory_context(config, label, phone=memory_phone) if config else ""
         if GLOBAL_DEBUG_MODE and not _is_whatsapp():
             print(f"[agent] memory_context result: len={len(memory_context)}", file=sys.stderr)
-        if memory_context:
-            parts.append(memory_context)
 
-    # ── 7b. Project conversation history ────────────────────────────
-    # The canvas stores full conversation turns in history.json. For entity
-    # mode we inject the last 4 hours into the prompt so the agent/LLM sees
-    # the same recent context the user is looking at. This is independent of
-    # (and more complete than) the summarized memory_list recall above.
-    skip_history_ctx = os.getenv('LOS_SKIP_HISTORY_CONTEXT') == '1'
-    if not skip_history_ctx:
+    # Project conversation history: the canvas stores full turns in
+    # history.json. In entity mode we inject the last 4 hours so the agent sees
+    # the same recent context the user is looking at; task mode keeps the
+    # label-aware window. This is more complete than the memory recall above.
+    raw_history = []
+    history_hours = None
+    history_limit = None
+    if os.getenv('LOS_SKIP_HISTORY_CONTEXT') != '1':
         history_file = os.getenv('LOS_HISTORY_FILE', '')
         if history_file:
             history_hours = 4 if context_mode == 'entity' else None
             history_limit = _history_limit_from_env()
             try:
-                raw_history = load_project_history(history_file, label, hours=history_hours,
+                raw_history = load_project_history(history_file, label,
+                                                   hours=history_hours,
                                                    max_blocks=history_limit)
-                if raw_history:
-                    # For the agent we render a compact text block rather than
-                    # injecting raw chat messages (the agent is an external
-                    # CLI, not an OpenAI-style chat API).
-                    parts.append(_format_history_block(raw_history,
-                                                         header="RECENT PROJECT HISTORY"))
-                    if GLOBAL_DEBUG_MODE and not _is_whatsapp():
-                        print(f"[agent] project_history injected: len={len(raw_history)} "
-                              f"hours={history_hours} "
-                              f"blocks={'all' if history_limit is None else history_limit}",
-                              file=sys.stderr)
             except Exception as e:
                 if GLOBAL_DEBUG_MODE and not _is_whatsapp():
                     print(f"[agent] project_history error: {e}", file=sys.stderr)
 
-    # ── 8. Callback/cron instructions ─────────────────────────────────
+    # Budget: the entity context, operating rules, tools and label prompts are
+    # mandatory. Conversation history is optional, so it is added newest-first
+    # and the oldest turns are dropped when the prompt would exceed the label's
+    # max_prompt_bytes. This keeps _clamp_prompt() from ever having to cut the
+    # mandatory head of the prompt.
+    if memory_context or raw_history:
+        limit = (max_prompt_bytes if max_prompt_bytes is not None
+                 else _max_prompt_bytes(config))
+        mandatory = "\n\n".join(parts)
+        budget = (limit
+                  - len(mandatory.encode('utf-8'))
+                  - len((user_prompt or '').encode('utf-8'))
+                  - 4096)  # framing, session reminder and argv slack
+        history_blocks = []
+
+        if raw_history and budget > 0:
+            block = _format_history_block_within_budget(
+                raw_history, budget, header="RECENT PROJECT HISTORY")
+            if block:
+                kept_lines = block.count("\n- ")
+                dropped = len(raw_history) - kept_lines
+                if dropped > 0:
+                    print(color(f"[agent] history trimmed: kept {kept_lines} of "
+                                f"{len(raw_history)} message(s) (budget={limit} bytes)",
+                                'orange'), file=sys.stderr)
+                if GLOBAL_DEBUG_MODE and not _is_whatsapp():
+                    print(f"[agent] project_history injected: len={len(raw_history)} "
+                          f"hours={history_hours} "
+                          f"blocks={'all' if history_limit is None else history_limit}",
+                          file=sys.stderr)
+                history_blocks.append(block)
+                budget -= len(block.encode('utf-8')) + 2
+        elif raw_history:
+            print(color("[agent] project history dropped to keep the prompt "
+                        "within budget", 'orange'), file=sys.stderr)
+
+        # Memory recall is supplementary: include it only if it still fits.
+        if memory_context:
+            if len(memory_context.encode('utf-8')) + 2 <= budget:
+                history_blocks.insert(0, memory_context)
+            else:
+                print(color("[agent] memory context dropped to keep the prompt "
+                            "within budget", 'orange'), file=sys.stderr)
+
+        parts.extend(history_blocks)
+
+    # ── 9. Callback/cron instructions ─────────────────────────────────
     if callback_block:
         parts.append(callback_block)
 
@@ -1815,20 +1966,122 @@ def _extract_agent_tool_calls(content):
     return preamble, tool_calls
 
 
+# Linux enforces two independent limits when execve() runs:
+#   * ARG_MAX        — total bytes for argv+envp (sysconf SC_ARG_MAX), and
+#   * MAX_ARG_STRLEN — bytes for any *single* argument (32 memory pages).
+# The second one is invisible to sysconf and is what bites large tool results:
+# a ~150 KB prompt is nowhere near ARG_MAX, yet execve() rejects it outright
+# with E2BIG ("[Errno 7] Argument list too long").  Keep a little slack off the
+# exact boundary so a trailing NUL never crosses it.
+_MAX_ARG_STRLEN_SLACK = 1024
+
+# Tool results are legitimately large (a 200-item todo pull is ~150 KB) and the
+# agent models in use have ~1M-token context windows, so prompts up to this
+# tolerance are handed to the agent verbatim.  Only a payload beyond it is
+# trimmed — and then only the middle, keeping the head and the tail so the
+# agent still sees the instruction and the most recent output.  Raise it per
+# aiconfig / .config label with `max_prompt_bytes`, or globally with
+# LOS_MAX_PROMPT_BYTES.  4 MiB is roughly 1M tokens of prose.
+_DEFAULT_MAX_PROMPT_BYTES = 4 * 1024 * 1024
+
+
+def _max_arg_strlen():
+    """Per-argument byte cap enforced by execve() (Linux MAX_ARG_STRLEN)."""
+    try:
+        page_size = os.sysconf('SC_PAGE_SIZE')
+    except (ValueError, AttributeError, OSError):
+        page_size = 4096  # every Linux arch we target uses 4 KiB pages
+    return 32 * page_size
+
+
+def _write_prompt_file(message, prefix):
+    """Write `message` to a private temp file and return its path."""
+    import tempfile
+    fd, tmp_path = tempfile.mkstemp(prefix=prefix, suffix='.txt', text=True)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(message)
+    return tmp_path
+
+
+def _max_prompt_bytes(*configs):
+    """
+    Resolve the prompt-size tolerance in bytes.
+
+    Precedence: LOS_MAX_PROMPT_BYTES environment variable → the first config
+    dict that sets `max_prompt_bytes` (callers pass the label config first so
+    .config wins over the aiconfig default) → _DEFAULT_MAX_PROMPT_BYTES.
+    """
+    raw = os.getenv('LOS_MAX_PROMPT_BYTES')
+    if not raw:
+        for cfg in configs:
+            if isinstance(cfg, dict) and cfg.get('max_prompt_bytes'):
+                raw = cfg['max_prompt_bytes']
+                break
+    try:
+        limit = int(raw) if raw else _DEFAULT_MAX_PROMPT_BYTES
+    except (TypeError, ValueError):
+        limit = _DEFAULT_MAX_PROMPT_BYTES
+    return limit if limit > 0 else _DEFAULT_MAX_PROMPT_BYTES
+
+
+def _clamp_prompt(message, limit):
+    """
+    Trim an oversized prompt to ~`limit` bytes, keeping head and tail.
+
+    The default tolerance is millions of bytes, so this only fires when a tool
+    result (or history block) is bigger than the agent's context can hold.  A
+    marker at the cut point tells the agent the result was trimmed and how to
+    ask for the rest, so it never silently reasons over a partial list.
+    """
+    data = message.encode('utf-8', errors='ignore')
+    if limit <= 0 or len(data) <= limit:
+        return message
+
+    omitted = len(data) - limit
+    marker = (
+        f"\n\n... [LOS: {omitted} bytes ({omitted // 1024} KB) of this prompt were "
+        f"omitted because it exceeded max_prompt_bytes={limit}. The head and tail "
+        f"are intact — re-request what you need with a narrower scope (e.g. "
+        f"todo_pull with a path) if the omitted entries are required, or raise "
+        f"max_prompt_bytes for this label.] ...\n\n"
+    )
+    keep = max(limit - len(marker.encode('utf-8')), 0)
+    head = keep // 2
+    tail = keep - head
+    trimmed = (data[:head].decode('utf-8', errors='ignore') + marker
+               + data[len(data) - tail:].decode('utf-8', errors='ignore'))
+
+    print(color(f"[agent] Prompt exceeded max_prompt_bytes={limit} ({len(data)} bytes); "
+                f"trimmed {omitted} bytes from the middle", 'orange', 'bold'),
+          file=sys.stderr)
+    log_message("AGENT_WARNING",
+                f"prompt trimmed to max_prompt_bytes={limit} from {len(data)} bytes "
+                f"({omitted} bytes omitted)")
+    return trimmed
+
+
 def _argv_too_long(argv):
     """
-    Estimate whether the constructed argv will exceed a safe fraction of the
-    kernel's ARG_MAX limit.  ARG_MAX is the maximum bytes for argv+envp; we
-    leave headroom for environment variables and the trailing NULs.
+    Estimate whether the constructed argv will exceed the kernel's limits.
+
+    Two independent limits apply, and both must be modelled: ARG_MAX bounds the
+    *total* argv+envp block (modelled here with 25% headroom for the
+    environment and trailing NULs), while MAX_ARG_STRLEN bounds each individual
+    argument.  Checking only the total is what let a 152 KB tool-result prompt
+    through to `-q` and made execve() fail with E2BIG.
     """
     try:
         arg_max = os.sysconf('SC_ARG_MAX')
     except (ValueError, AttributeError):
         arg_max = 2 * 1024 * 1024  # conservative fallback
-    # Reserve ~20% for environment variables, delimiter bytes, and binary path.
+    # Reserve ~25% for environment variables, delimiter bytes, and binary path.
     safe_max = int(arg_max * 0.75)
-    total = sum(len(arg.encode('utf-8', errors='ignore')) for arg in argv)
-    return total > safe_max
+
+    lengths = [len(arg.encode('utf-8', errors='ignore')) for arg in argv]
+    if sum(lengths) > safe_max:
+        return True
+    per_arg_max = _max_arg_strlen() - _MAX_ARG_STRLEN_SLACK
+    return any(length > per_arg_max for length in lengths)
 
 
 def _prepare_agent_message(cmd, message, agent_config):
@@ -1863,10 +2116,7 @@ def _prepare_agent_message(cmd, message, agent_config):
         return cmd, None, None
 
     # Oversized message: write to temp file and pass by path or stdin.
-    import tempfile
-    fd, tmp_path = tempfile.mkstemp(prefix='los-agent-msg-', suffix='.txt', text=True)
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(message)
+    tmp_path = _write_prompt_file(message, 'los-agent-msg-')
 
     print(f"[agent] Message too long for argv ({len(message)} chars); "
           f"using temp file {tmp_path}", file=sys.stderr)
@@ -2031,7 +2281,7 @@ def _tail_text(text, limit=600):
 
 
 def _invoke_hermes(bin_path, agent_id, message, thinking, timeout,
-                   session_id=None, agent_config=None):
+                   session_id=None, agent_config=None, max_prompt_bytes=None):
     """
     Run a single Hermes chat turn and return (response_text, model).
 
@@ -2039,6 +2289,11 @@ def _invoke_hermes(bin_path, agent_id, message, thinking, timeout,
     It is invoked non-interactively with:
 
         hermes chat -q <prompt> -Q --continue <session_name> --create-if-missing
+
+    Oversized prompts are delivered with --query-file instead of -q: the kernel
+    caps a single argv string at MAX_ARG_STRLEN (32 pages, 128 KB here), so a
+    large tool result cannot travel on the command line no matter how much
+    context room the model has.
 
     Quiet mode (-Q) prints:
         session_id: <id>
@@ -2048,6 +2303,9 @@ def _invoke_hermes(bin_path, agent_id, message, thinking, timeout,
     LOS tool loop resumes the same Hermes conversation.
     """
     cfg = agent_config or {}
+    if max_prompt_bytes is None:
+        max_prompt_bytes = _max_prompt_bytes(cfg)
+    message = _clamp_prompt(message, max_prompt_bytes)
 
     # Do NOT pass --max-turns / --reasoning on this invocation.  The dispatch
     # creates a fresh titled session (--create-if-missing) and then resumes it,
@@ -2072,13 +2330,15 @@ def _invoke_hermes(bin_path, agent_id, message, thinking, timeout,
            '--accept-hooks']             # auto-approve unseen shell hooks
 
     tmp_path = None
+    # The flags that make up the non-interactive Hermes call; the prompt is
+    # appended below as either -q <prompt> or --query-file <path>.
+    base_cmd = list(cmd)
     try:
         # Pass the prompt via -q when it fits, otherwise via --query-file.
+        # A prompt above the kernel's per-argument cap MUST go through a file —
+        # execve() fails with E2BIG long before ARG_MAX is reached.
         if _argv_too_long(cmd + ['-q', message]):
-            import tempfile
-            fd, tmp_path = tempfile.mkstemp(prefix='los-hermes-msg-', suffix='.txt', text=True)
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                f.write(message)
+            tmp_path = _write_prompt_file(message, 'los-hermes-msg-')
             print(f"[agent] Hermes message too long for argv ({len(message)} chars); "
                   f"using temp file {tmp_path}", file=sys.stderr)
             cmd = cmd + ['--query-file', tmp_path]
@@ -2094,8 +2354,25 @@ def _invoke_hermes(bin_path, agent_id, message, thinking, timeout,
             display_cmd[-1] = f"{msg_preview}{'...' if len(str(cmd[-1])) > 80 else ''}"
         print(f"[agent] Running: {' '.join(display_cmd)} ...", file=sys.stderr)
 
-        result = subprocess.run(cmd, capture_output=True, text=True,
-                                timeout=subprocess_timeout)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    timeout=subprocess_timeout)
+        except OSError as exc:
+            # E2BIG still possible when a large environment eats into the argv
+            # budget or the platform's per-argument cap is smaller than Linux's
+            # 32-page default.  Retry once through a query file instead of
+            # aborting the whole dispatch.
+            if exc.errno != errno.E2BIG or tmp_path is not None:
+                raise
+            print(color("[agent] execve() rejected the inline prompt (E2BIG); "
+                        "retrying via --query-file", 'orange', 'bold'), file=sys.stderr)
+            log_message("AGENT_WARNING",
+                        "hermes execve() rejected inline prompt (E2BIG); "
+                        "retried via --query-file")
+            tmp_path = _write_prompt_file(message, 'los-hermes-msg-')
+            result = subprocess.run(base_cmd + ['--query-file', tmp_path],
+                                    capture_output=True, text=True,
+                                    timeout=subprocess_timeout)
 
         # Forward Hermes stderr (warnings, provider errors, etc.).
         if result.stderr:
@@ -2141,7 +2418,8 @@ def _invoke_hermes(bin_path, agent_id, message, thinking, timeout,
 
 
 def _invoke_agent(bin_path, agent_id, message, thinking, timeout,
-                  session_id=None, agent_config=None, provider=None):
+                  session_id=None, agent_config=None, provider=None,
+                  max_prompt_bytes=None):
     """
     Run a single external agent turn and return (response_text, model).
 
@@ -2150,9 +2428,16 @@ def _invoke_agent(bin_path, agent_id, message, thinking, timeout,
     json.JSONDecodeError propagate to the caller for unified handling.
     """
     provider = (provider or '').lower()
+    if max_prompt_bytes is None:
+        max_prompt_bytes = _max_prompt_bytes(agent_config or {})
+    # Bound the prompt to the model's usable context before it reaches the CLI;
+    # the default tolerance is large enough that normal tool results (a 150 KB
+    # todo pull, for example) pass through untouched.
+    message = _clamp_prompt(message, max_prompt_bytes)
+
     if provider == 'hermes':
         return _invoke_hermes(bin_path, agent_id, message, thinking, timeout,
-                              session_id, agent_config)
+                              session_id, agent_config, max_prompt_bytes)
 
     cmd = [bin_path, 'agent',
            '--agent', agent_id,
@@ -2327,7 +2612,12 @@ def _agent_session_reminder():
         "{\"tool\": \"<name>\", \"parameters\": {...}} — the tool result arrives as the next message.\n"
         "- 'Sent'/'done' claims require an actual tool call with a success result. Never "
         "announce actions you haven't completed, and if you cannot actually see/load an "
-        "image, say so honestly.]"
+        "image, say so honestly.\n"
+        "- Do not add calendar, todo, or crontab items without permission or "
+        "instruction; propose them and wait for approval.\n"
+        "- If your reply leaves the user something to do, end it with a final line "
+        "`[[FLAG]]` (or `[[FLAG: short note]]`) so it lands in their flagged list; "
+        "use this sparingly and never mention the marker.]"
     )
 
 
@@ -2437,6 +2727,11 @@ def call_agent(agent_config, prompt, los_config=None):
     # Max tool-loop turns — mirrors the LLM path's max_steps (default 9).
     max_steps = int((los_config or {}).get('max_tool_steps')
                     or agent_config.get('max_tool_steps', 9))
+    # Prompt-size tolerance (bytes).  Large tool results are expected — a big
+    # agenda's todo_pull is hundreds of KB — and the agent models have ~1M-token
+    # contexts, so the tolerance is deliberately generous.  The label's .config
+    # wins over the aiconfig, and LOS_MAX_PROMPT_BYTES wins over both.
+    max_prompt_bytes = _max_prompt_bytes(los_config, agent_config)
 
     # Log gateway_url if present (informational — some agents read it from their own config)
     gateway_url = agent_config.get('gateway_url', '')
@@ -2469,6 +2764,8 @@ def call_agent(agent_config, prompt, los_config=None):
             "Keep the URL query parameters exactly as given (user, path, token, label);\n"
             "the label parameter is what identifies you as the sender, so the result is\n"
             "attributed to the right agent. You may set job= to any id of your choosing.\n"
+            "If your result leaves the user something to do, end the message text with\n"
+            "a final line [[FLAG]] (or [[FLAG: short note]]) so it is flagged for them.\n"
             "[/LOS-CALLBACK-INSTRUCTIONS]"
         )
         log_message("AGENT", f"callback_url_injected={webhook_url}")
@@ -2497,7 +2794,19 @@ def call_agent(agent_config, prompt, los_config=None):
     # already holds the conversation).
     context_block = _build_agent_tool_context(
         los_config, callback_block=callback_block, user_prompt=prompt,
-        persistent_session=persistent_session)
+        persistent_session=persistent_session,
+        max_prompt_bytes=max_prompt_bytes)
+
+    # The entity block and operating rules are mandatory: never let the
+    # _invoke_agent clamp cut them out. If the configured tolerance is smaller
+    # than the mandatory context, raise it for this dispatch.
+    required = len(context_block.encode('utf-8')) + len(prompt.encode('utf-8')) + 2
+    if required > max_prompt_bytes:
+        print(color(f"[agent] max_prompt_bytes={max_prompt_bytes} is below the "
+                    f"mandatory context ({required} bytes); raising it for this "
+                    f"dispatch to keep the entity context and rules intact",
+                    'orange'), file=sys.stderr)
+        max_prompt_bytes = required + 1024
 
     # ── Session priming ───────────────────────────────────────────────
     # A persistent agent session only needs the full context block ONCE — the
@@ -2522,7 +2831,8 @@ def call_agent(agent_config, prompt, los_config=None):
 
     log_message("AGENT",
                 f"provider={provider} agent={agent_id} gateway={gateway_url} bin={bin_path} "
-                f"session={session_id} prompt_len={len(prompt)} max_steps={max_steps}")
+                f"session={session_id} prompt_len={len(prompt)} max_steps={max_steps} "
+                f"max_prompt_bytes={max_prompt_bytes}")
 
     # Log the agent's first-turn prompt in the same structured format as LLM calls.
     # The model is not known yet (it comes back from the agent on step 1), so log '?' for now.
@@ -2540,7 +2850,8 @@ def call_agent(agent_config, prompt, los_config=None):
                   file=sys.stderr)
             response_text, model = _invoke_agent(
                 bin_path, agent_id, current_message, thinking, timeout,
-                session_id, agent_config, provider=provider)
+                session_id, agent_config, provider=provider,
+                max_prompt_bytes=max_prompt_bytes)
 
             # The session demonstrably received the full context once step 1
             # succeeded — record priming so later dispatches send the short
@@ -2731,36 +3042,102 @@ def _parse_history_timestamp(ts):
         return None
 
 
+def _history_line(m):
+    """Render one history message as a compact '- <time><role>: <first line>'."""
+    if not isinstance(m, dict):
+        return ''
+    role = m.get('role', '?')
+    content = (m.get('content') or '').strip()
+    # Older history entries can still carry the agent's tool-activity
+    # transcript ahead of the reply; the first line is all this block
+    # shows, so clean it before picking that line.
+    if role == 'assistant':
+        content = _strip_agent_activity(content)
+    if not content:
+        return ''
+    label = m.get('label')
+    ts = m.get('timestamp', '')
+    ts_short = ''
+    if ts:
+        dt = _parse_history_timestamp(ts)
+        if dt:
+            ts_short = dt.strftime("%Y-%m-%d %H:%M") + " "
+    role_label = 'User'
+    if role == 'assistant':
+        role_label = f'Assistant ({label})' if label else 'Assistant'
+    # Keep the first line; if multi-line, show a compact indicator.
+    first_line = content.splitlines()[0]
+    suffix = " ..." if len(content.splitlines()) > 1 else ""
+    return f"- {ts_short}{role_label}: {first_line}{suffix}"
+
+
 def _format_history_block(messages, header="RECENT PROJECT HISTORY"):
     """Turn a list of {role, content, ...} messages into a prompt text block."""
     if not messages:
         return ""
     lines = [f"**{header}:**"]
     for m in messages:
-        role = m.get('role', '?')
-        content = (m.get('content') or '').strip()
-        # Older history entries can still carry the agent's tool-activity
-        # transcript ahead of the reply; the first line is all this block
-        # shows, so clean it before picking that line.
-        if role == 'assistant':
-            content = _strip_agent_activity(content)
-        if not content:
+        line = _history_line(m)
+        if line:
+            lines.append(line)
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def _format_history_block_within_budget(messages, budget,
+                                        header="RECENT PROJECT HISTORY"):
+    """
+    Format the newest suffix of `messages` that fits in `budget` bytes.
+
+    The oldest turns are dropped first, per the prompt policy: the permanent
+    entity context and operating rules must survive context pressure, and
+    conversation history is the part that can go.  Returns '' when not even
+    the newest turn fits.
+    """
+    if not messages or budget <= 0:
+        return ''
+    header_line = f"**{header}:**"
+    used = len(header_line.encode('utf-8')) + 1  # newline joining header→lines
+    kept = []
+    for m in reversed(messages):          # newest first
+        line = _history_line(m)
+        if not line:
             continue
-        label = m.get('label')
-        ts = m.get('timestamp', '')
-        ts_short = ''
-        if ts:
-            dt = _parse_history_timestamp(ts)
-            if dt:
-                ts_short = dt.strftime("%Y-%m-%d %H:%M") + " "
-        role_label = 'User'
-        if role == 'assistant':
-            role_label = f'Assistant ({label})' if label else 'Assistant'
-        # Keep the first line; if multi-line, show a compact indicator.
-        first_line = content.splitlines()[0]
-        suffix = " ..." if len(content.splitlines()) > 1 else ""
-        lines.append(f"- {ts_short}{role_label}: {first_line}{suffix}")
-    return "\n".join(lines)
+        size = len(line.encode('utf-8')) + 1
+        if used + size > budget:
+            break
+        kept.append(line)
+        used += size
+    if not kept:
+        return ''
+    kept.reverse()
+    return header_line + "\n" + "\n".join(kept)
+
+
+def _trim_history_to_budget(prior_messages, fixed_bytes, limit):
+    """
+    Drop the oldest conversation turns from `prior_messages` (in place) until
+    the prompt fits `limit` bytes.
+
+    `fixed_bytes` is the size of the parts that must NOT be trimmed: the system
+    prompt (which carries the permanent entity context and operating rules)
+    plus the current user prompt.  Returns the number of messages dropped.
+    """
+    def _nbytes(msgs):
+        return sum(len((m.get('content') or '').encode('utf-8')) for m in msgs)
+
+    total = fixed_bytes + _nbytes(prior_messages)
+    dropped = 0
+    while prior_messages and total > limit:
+        # Drop a whole turn: the leading user message plus any assistant
+        # replies that belong to it, so the transcript stays well-formed.
+        removed = prior_messages.pop(0)
+        total -= len((removed.get('content') or '').encode('utf-8'))
+        dropped += 1
+        while prior_messages and prior_messages[0].get('role') == 'assistant':
+            removed = prior_messages.pop(0)
+            total -= len((removed.get('content') or '').encode('utf-8'))
+            dropped += 1
+    return dropped
 
 
 def _history_limit_from_env():
@@ -3034,6 +3411,23 @@ def main():
                         'cyan'), file=sys.stderr)
         else:
             print(color(f"[history] No prior messages to inject (file={history_file or 'not set'}, context={context_mode})", 'dim'), file=sys.stderr)
+
+    # Context budget: the system prompt carries the permanent entity context
+    # and the operating rules, which must never be trimmed. If the prompt is
+    # over the label's tolerance, drop the OLDEST conversation history first.
+    if prior_messages:
+        limit = _max_prompt_bytes(config, llm_config)
+        fixed_bytes = (len(system_prompt.encode('utf-8'))
+                       + len(prompt.encode('utf-8')))
+        if fixed_bytes > limit:
+            print(color(f"[history] system prompt ({fixed_bytes} bytes) already exceeds "
+                        f"max_prompt_bytes={limit}; keeping the entity context and "
+                        f"operating rules intact", 'orange'), file=sys.stderr)
+        dropped = _trim_history_to_budget(prior_messages, fixed_bytes, limit)
+        if dropped:
+            print(color(f"[history] trimmed {dropped} oldest message(s) to fit "
+                        f"max_prompt_bytes={limit} (entity context and rules kept)",
+                        'orange'), file=sys.stderr)
 
     # Build the messages list: system + prior history + current user prompt
     messages = [{"role": "system", "content": system_prompt}]

@@ -615,7 +615,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const strip = (window.canvasAPI && typeof window.canvasAPI.stripAgentActivity === 'function')
                 ? window.canvasAPI.stripAgentActivity
                 : function(t) { return t; };
-            const reply = strip(content);
+            let reply = strip(content);
+            // Hide the trailing [[FLAG]] marker line from the AI window.
+            if (window.canvasAPI && typeof window.canvasAPI.stripFlagMarker === 'function') {
+                reply = window.canvasAPI.stripFlagMarker(reply);
+            }
             if (reply) html += `<pre class="ai-response-text">${escapeHtml(reply.trim())}</pre>`;
         }
 
@@ -669,10 +673,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         // Build full prompt prefix depending on the active Context mode.
-        // - 'task'   : same as legacy behavior — include the selected task as context.
-        // - 'entity' : no task context here; aicall.py will inject the entity's
-        //              identity/omni/goals via the LOS_ENTITY_REL_PATH env var.
-        // - 'none'   : strip all extra context — just the user's raw prompt.
+        // The entity's identity/omni/goals are ALWAYS sent by aicall.py (for
+        // the entity and its ancestors, comments stripped), so this prefix
+        // only decides whether the selected task itself is included.
+        // - 'task'   : include the selected task/event as context.
+        // - 'entity' : no task context; the canvas talks to the entity itself.
+        // - 'none'   : no task context and no agenda-write tools.
         let fullPrompt = prompt;
         if (contextMode === 'task' && typeof window.getSelectedItemContext === 'function') {
             const ctx = window.getSelectedItemContext();
@@ -706,17 +712,19 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         try {
-            // Forward the active Context mode + entity path so the server can
-            // tell aicall.py to inject the entity's identity/omni/goals
-            // (when mode == 'entity') and skip irrelevant context blocks.
-            // "hist:" is how many conversation blocks (prompt + response) the
-            // server tells aicall.py to pull from history.json.
+            // Forward the active Context mode + entity path. aicall.py always
+            // injects that entity's identity/omni/goals (plus its ancestors);
+            // the path here only chooses WHICH entity is current. In Task mode
+            // the selected task's entity wins, then the agenda selected in the
+            // sidebar (so "Task" with nothing selected still carries context).
             const historyLimit = aiHistoryLimit ? aiHistoryLimit.value : 'all';
             const streamBody = {
                 label:        selectedLabel,
                 prompt:       fullPrompt,
                 context_mode: contextMode,
-                entity_path:  (contextMode === 'entity') ? getActiveEntityPath() : (currentTaskPath || ''),
+                entity_path:  (contextMode === 'entity')
+                    ? getActiveEntityPath()
+                    : (currentTaskPath || currentAgendaPath || ''),
                 project_id:   currentTaskId || null,
                 history_limit: historyLimit,
             };

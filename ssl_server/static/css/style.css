@@ -3920,6 +3920,61 @@ body.dark-theme .notif-item-label { color: #bbb; }
 }
 body.dark-theme .notif-item-snippet { color: #ccc; }
 
+/* ── Flagged Items Dropdown ────────────────────────────────────────────── */
+.flag-btn { color: #9a9a9a; }
+.flag-has-items .fa-flag { color: #e53935; }
+.flag-panel { width: 380px; }
+
+.flag-item-title {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: #333;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 290px;
+}
+body.dark-theme .flag-item-title { color: #ddd; }
+
+.flag-clear-btn {
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: #999;
+    font-size: 0.78rem;
+    padding: 2px 5px;
+    border-radius: 4px;
+    flex: 0 0 auto;
+    transition: color 0.15s, background 0.15s;
+}
+.flag-clear-btn:hover {
+    color: #e53935;
+    background: rgba(229, 57, 53, 0.12);
+}
+body.dark-theme .flag-clear-btn:hover {
+    background: rgba(229, 57, 53, 0.2);
+}
+
+.flag-item-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 4px;
+    font-size: 0.7rem;
+    color: #888;
+}
+.flag-item-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: rgba(0, 0, 0, 0.06);
+    border-radius: 4px;
+    padding: 1px 5px;
+    white-space: nowrap;
+}
+body.dark-theme .flag-item-chip { background: rgba(255, 255, 255, 0.08); }
+
 /* ============================================
    NOTIFICATION CLICK HIGHLIGHT STYLES
    ============================================ */

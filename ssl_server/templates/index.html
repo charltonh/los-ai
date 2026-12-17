@@ -138,6 +138,22 @@
                     </button>
                 </div>
 
+                <!-- Flagged action items -->
+                <div class="notif-dropdown flag-dropdown" id="flag-dropdown">
+                    <button class="notif-btn flag-btn" id="flag-btn" title="Flagged items" aria-expanded="false">
+                        <i class="fas fa-flag"></i>
+                        <span class="notif-badge flag-badge" id="flag-badge" style="display:none">0</span>
+                    </button>
+                    <div class="notif-panel flag-panel" id="flag-panel" style="display:none">
+                        <div class="notif-panel-header">
+                            <span><i class="fas fa-flag"></i> Flagged</span>
+                        </div>
+                        <div id="flag-list" class="notif-list">
+                            <div class="notif-empty">No flagged items</div>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Notifications bell -->
                 <div class="notif-dropdown" id="notif-dropdown">
                     <button class="notif-btn" id="notif-btn" title="Notifications">
@@ -794,5 +810,6 @@
     <script src="/static/js/canvas.js"></script> <!-- Canvas history viewer + streaming terminal -->
     <script src="/static/js/todo.js"></script> <!-- Moved here -->
     <script src="/static/js/notifications.js"></script>
+    <script src="/static/js/flagged.js"></script> <!-- Flagged action-items dropdown -->
 </body>
 </html>

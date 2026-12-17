@@ -649,6 +649,58 @@ def show_qr(action=None):
 def get_config():
     return jsonify(MCP_CONFIG)
 
+
+@app.route('/debug', methods=['GET'])
+def debug_status():
+    """Read-only diagnostics: login state, monitor thread, sidebar snapshot."""
+    if not whatsapp:
+        return jsonify({"whatsapp": None}), 503
+    state = {
+        "is_authenticated": bool(whatsapp.is_authenticated),
+        "driver_alive": whatsapp.driver_alive(),
+        "monitoring": bool(whatsapp.monitoring),
+        "monitor_thread_alive": bool(
+            whatsapp.monitor_thread and whatsapp.monitor_thread.is_alive()),
+        "last_messages_initialized": bool(whatsapp.last_messages_initialized),
+        "last_messages": dict(whatsapp.last_messages),
+        "last_error": whatsapp.last_error,
+        "last_loop_at": whatsapp.last_loop_at,
+        "seconds_since_loop": round(time.time() - whatsapp.last_loop_at, 1)
+        if whatsapp.last_loop_at else None,
+        "poll_count": whatsapp.poll_count,
+        "last_row_error": whatsapp.last_row_error,
+    }
+    if not whatsapp.driver_alive():
+        return jsonify(state)
+    with whatsapp.driver_lock:
+        try:
+            d = whatsapp.driver
+            state["url"] = d.current_url
+            state["title"] = d.title
+            state["sidebar"] = d.execute_script("""
+                var pane = document.querySelector('#pane-side');
+                if (!pane) return {error: 'no #pane-side'};
+                var rows = Array.from(pane.querySelectorAll('[role=row], [role=listitem]'));
+                return rows.slice(0, 10).map(function(el) {
+                    var nameEl = el.querySelector('span[title]') || el.querySelector('span[dir=auto]');
+                    var name = nameEl ? (nameEl.getAttribute('title') || nameEl.textContent || '').trim() : '';
+                    var spans = Array.from(el.querySelectorAll('span[dir=ltr], span[dir=auto]'));
+                    var previews = spans.map(function(s) { return (s.textContent || '').trim(); })
+                                       .filter(function(t) { return t; });
+                    return {name: name, previews: previews,
+                            dataId: el.getAttribute('data-id') || '',
+                            text: (el.textContent || '').trim().slice(0, 200)};
+                });
+            """)
+            state["js_counts"] = d.execute_script(
+                "return {rows: document.querySelectorAll('[role=row]').length, "
+                "listitems: document.querySelectorAll('[role=listitem]').length, "
+                "paneSide: document.querySelectorAll('#pane-side').length, "
+                "side: document.querySelectorAll('#side').length};")
+        except Exception as e:
+            state["error"] = str(e)
+    return jsonify(state)
+
 @app.route('/tools/whatsapp_send_image', methods=['POST'])
 def use_whatsapp_send_image():
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -714,13 +766,13 @@ def use_whatsapp_send_image():
             return jsonify({"error": f"Image file not found: {final_path}"}), 400
 
         result = whatsapp.send_image(recipient, final_path, caption)
-        if result.get("success"):
+        if isinstance(result, dict) and result.get("success"):
             # Surface the delivery-verification detail so the caller (and the
             # agent) knows whether the image actually appeared in the chat.
             return jsonify({"success": True,
                             "result": result.get("message", f"Image sent to {recipient}")})
-        else:
-            return jsonify(result)
+        err = (result or {}).get("error") or "Failed to send WhatsApp image"
+        return jsonify({"error": err})
 
     except requests.exceptions.RequestException as re_err:
         return jsonify({"error": f"Failed to download image: {re_err}"}), 500
@@ -757,13 +809,16 @@ def use_whatsapp_send():
 
     # Use WhatsApp automation to send message
     result = whatsapp.send_message(recipient_number, message)
-    if 'success' in result and result['success']:
+    if isinstance(result, dict) and result.get('success'):
         return jsonify({
             "success": True,
             "result": f"WhatsApp message sent to {recipient_number}"
         })
-    else:
-        return jsonify(result)
+    # Keep the historical 200 + {"error": ...} contract: aicall already turns
+    # the "error" field into an LLM-visible tool error.  (The action MCP server
+    # proxy now inspects the body instead of trusting HTTP 200 alone.)
+    err = (result or {}).get('error') or "Failed to send WhatsApp message"
+    return jsonify({"error": err})
 
 def cleanup():
     """Clean up WhatsApp automation on exit"""

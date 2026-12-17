@@ -127,6 +127,18 @@ is a starting point, not a spec. Its paths are absolute and were written for
 your account when the user was created, so the same templates work wherever
 LOS is installed. The templates themselves live in `/los/sys/newuser/`.
 
+### Large tool results
+
+Agent turns receive MCP tool results inline, and those results can be big — a
+busy agenda's `todo_pull` runs to a few hundred KB. Prompts are handed to the
+agent verbatim up to `max_prompt_bytes` (default 4 MiB, roughly a 1M-token
+context; set it per aiconfig or `.config` label, or globally with
+`LOS_MAX_PROMPT_BYTES`). Anything too large for a command line is delivered
+through a temporary query file, because the kernel caps a *single* argument at
+128 KB regardless of how much context the model has. Only a payload beyond
+`max_prompt_bytes` is trimmed, and then the middle is dropped with an explicit
+marker so the agent knows the result was incomplete.
+
 ## Installation
 
 > **Status:** LOS is in active development. Contributions are welcome.
@@ -281,6 +293,15 @@ That's what the `identity` and `goals` files are for.
 
 And every entity can have a set of rules that always apply — guidelines, a
 system prompt, anything that should shape every decision. That's `omni`.
+
+The AI always receives the active entity's `identity`, `omni` and `goals` in
+its system prompt. The files are read fresh each time the prompt is built, so
+edits take effect on the next call; only the active entity's files are used
+(parent entities are not merged in). That block is not tied to the dashboard's
+Context dropdown: tasks, entity chats, cron entries and external agents all
+get it. A label can pin the entity it represents with `entity=money/hunt` in
+its `.config` section (useful for runs that never go through the UI), or opt
+out entirely with `entity=none`.
 
 In practice, nobody keeps their agenda perfectly up to date. That's fine —
 the system is built to run and sustain itself without your constant attention.

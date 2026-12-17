@@ -287,7 +287,13 @@
          * (the ``│ path`` / ``│ @@`` / ``│ +`` diff block) from a reply.
          * Shared with ai.js so the AI window shows the same clean text.
          */
-        stripAgentActivity: stripAgentActivity
+        stripAgentActivity: stripAgentActivity,
+
+        /**
+         * Remove trailing [[FLAG]] / [[FLAG: note]] marker lines from text
+         * for display; the server strips them before saving the reply.
+         */
+        stripFlagMarker: stripFlagMarker
     };
 
     // --- History Loading ---
@@ -363,10 +369,16 @@
             const toggleArrow  = hasResponse ? `<span class="canvas-pair-arrow">${isExpanded ? '▲' : '▼'}</span>` : '';
             const labelBadge   = label ? `<span class="canvas-label-badge">${escHtml(label)}</span>` : '';
 
-            // The role icon doubles as the flag toggle for this block.
-            const isFlagged = !!(anchorMsg && anchorMsg.flagged);
+            // The role icon doubles as the flag toggle for this block. A block
+            // counts as flagged when either its prompt or its reply is flagged
+            // (AI callbacks flag their own response).
+            const flagNote = (pair.user && pair.user.flag_note) || (pair.assistant && pair.assistant.flag_note) || '';
+            const isFlagged = !!((pair.user && pair.user.flagged) || (pair.assistant && pair.assistant.flagged));
+            const flagTitle = isFlagged
+                ? ('Flagged' + (flagNote ? ': ' + flagNote : '') + ' — click to clear')
+                : 'Flag this action item';
             const roleIcon  = isFlagged
-                ? `<span class="canvas-pair-role-icon canvas-pair-role-icon-flagged" role="button" tabindex="0" title="Flagged — click to clear">🚩</span>`
+                ? `<span class="canvas-pair-role-icon canvas-pair-role-icon-flagged" role="button" tabindex="0" title="${escAttr(flagTitle)}">🚩</span>`
                 : `<span class="canvas-pair-role-icon" role="button" tabindex="0" title="Flag this action item">👤</span>`;
 
             // ── Header (always visible, clickable if there's a response) ──
@@ -605,29 +617,50 @@
         const location = locatePairInHistory(idx);
         if (!location) return;
 
-        const wasFlagged = !!anchorMsg.flagged;
+        // A block can be flagged on its anchor message (manual flag) or on the
+        // assistant reply (AI/agent callback flag). Collect whichever entries
+        // are flagged so clearing removes them all in one request.
+        const pairMembers = [pair.user, pair.assistant].filter(Boolean);
+        const flaggedMembers = pairMembers.filter(function(m) { return !!m.flagged; });
+        const wasFlagged = flaggedMembers.length > 0;
         const willFlag = !wasFlagged;
+        const snapshot = pairMembers.map(function(m) {
+            return { msg: m, flagged: !!m.flagged, note: m.flag_note };
+        });
 
         // Optimistic update: the icon and local history change immediately,
         // then the server write confirms it.
         if (willFlag) {
             anchorMsg.flagged = true;
+            delete anchorMsg.flag_note;
         } else {
-            delete anchorMsg.flagged;
+            flaggedMembers.forEach(function(m) {
+                delete m.flagged;
+                delete m.flag_note;
+            });
         }
         setRoleIconState(iconEl, willFlag, { confirm: !willFlag });
 
         iconEl.dataset.flagBusy = '1';
         try {
             const params = new URLSearchParams({ path: currentEntityPath || '' });
+            const payload = { flagged: willFlag };
+            if (willFlag) {
+                payload.id = anchorMsg.id || null;
+                payload.index = location.startIdx;
+            } else {
+                const memberIds = flaggedMembers.map(function(m) { return m.id; }).filter(Boolean);
+                if (memberIds.length) {
+                    payload.ids = memberIds;
+                } else {
+                    payload.id = (flaggedMembers[0] && flaggedMembers[0].id) || anchorMsg.id || null;
+                    payload.index = location.startIdx;
+                }
+            }
             const resp = await fetch(`/api/project/${encodeURIComponent(currentTaskId)}/history/flag?${params}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    id: anchorMsg.id || null,
-                    index: location.startIdx,
-                    flagged: willFlag
-                })
+                body: JSON.stringify(payload)
             });
             const data = await resp.json().catch(function() { return {}; });
             if (!resp.ok || !data.success) {
@@ -635,11 +668,15 @@
             }
         } catch (err) {
             // Roll the local state and the icon back to what they were.
-            if (wasFlagged) {
-                anchorMsg.flagged = true;
-            } else {
-                delete anchorMsg.flagged;
-            }
+            snapshot.forEach(function(s) {
+                if (s.flagged) {
+                    s.msg.flagged = true;
+                    if (s.note) s.msg.flag_note = s.note;
+                } else {
+                    delete s.msg.flagged;
+                    delete s.msg.flag_note;
+                }
+            });
             setRoleIconState(iconEl, wasFlagged, { confirm: false });
             console.error('[canvas] flag update failed:', err);
             alert('Failed to update flag: ' + (err.message || 'Server error'));
@@ -951,12 +988,17 @@
             const line = e.data.replace(/\\n/g, '\n');
             streamOutputBuffer += line + '\n';
             if (outEl) {
-                const span = document.createElement('span');
-                span.className = 'canvas-stream-line';
-                span.textContent = line;
-                outEl.appendChild(span);
-                outEl.appendChild(document.createElement('br'));
-                outEl.scrollTop = outEl.scrollHeight;
+                // Hide the trailing [[FLAG]] marker line until the server saves
+                // the response (where it is stripped and stored as flagged).
+                const displayLine = stripFlagMarker(line);
+                if (displayLine.length || !line.trim()) {
+                    const span = document.createElement('span');
+                    span.className = 'canvas-stream-line';
+                    span.textContent = displayLine;
+                    outEl.appendChild(span);
+                    outEl.appendChild(document.createElement('br'));
+                    outEl.scrollTop = outEl.scrollHeight;
+                }
             }
             if (statusEl) statusEl.textContent = 'Receiving output…';
         });
@@ -1130,6 +1172,25 @@
         const d = document.createElement('div');
         d.textContent = String(text);
         return d.innerHTML;
+    }
+
+    function escAttr(text) {
+        return String(text)
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+    }
+
+    // AI replies can carry a trailing [[FLAG]] / [[FLAG: note]] marker line.
+    // The server strips it before saving; hide it from the live stream and
+    // AI-window output in the meantime.
+    const FLAG_MARKER_RE = /^\s*\[\[FLAG(?::\s*(.*?))?\]\]\s*$/i;
+    function stripFlagMarker(text) {
+        if (!text) return text;
+        return String(text).split('\n')
+            .filter(function(line) { return !FLAG_MARKER_RE.test(line); })
+            .join('\n');
     }
 
     // --- Listen for task events from editor.js / notifications.js ---

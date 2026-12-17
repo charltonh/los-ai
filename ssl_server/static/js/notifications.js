@@ -88,20 +88,13 @@
         notifications.forEach(n => list.appendChild(makeRow(n)));
     }
 
-    // ── Click on a single notification ───────────────────────────────────
-    async function onNotifClick(n, row) {
-        // Mark it read locally
-        row.classList.remove('notif-unread');
-        row.classList.add('notif-read');
-
-        // Mark read on the server (fire-and-forget)
-        fetch(`/api/notifications/${encodeURIComponent(n.id)}/read`, { method: 'POST' })
-            .then(r => r.json())
-            .then(d => { if (d.unread !== undefined) setCount(d.unread); })
-            .catch(() => {});
-
+    // ── Open the project / canvas block for an entry ──────────────────────
+    // Shared with flagged.js: notification clicks (mark read + open) and
+    // flagged-item clicks (open without clearing the flag) both land on the
+    // exact conversation block this way.
+    function openProjectEntry(entry) {
         // 1. Switch to the correct agenda entity if needed
-        const targetEntity = n.entity_path || '';
+        const targetEntity = entry.entity_path || '';
         const currentEntity = (typeof window.getCurrentEntityPath === 'function')
             ? window.getCurrentEntityPath() : '';
 
@@ -117,7 +110,7 @@
         }
 
         // 2. Switch to the appropriate tab and select/highlight the task
-        const taskType = n.task_type || 'project';
+        const taskType = entry.task_type || 'project';
         const tabMap = { 'calendar': 'calendar-tab', 'todo': 'todo-tab', 'crontab': 'crontab-tab', 'project': null };
         const targetTab = tabMap[taskType];
 
@@ -129,37 +122,37 @@
             // Wait for data to load then highlight/select the task
             setTimeout(() => {
                 if (taskType === 'todo' && typeof window.highlightTodoById === 'function') {
-                    window.highlightTodoById(n.task_id);
-                    const todo = window.todos ? window.todos.find(t => t.id === n.task_id) : null;
+                    window.highlightTodoById(entry.task_id);
+                    const todo = window.todos ? window.todos.find(t => t.id === entry.task_id) : null;
                     if (todo && typeof loadTodoContent === 'function') {
-                        loadTodoContent(n.task_id, targetEntity);
+                        loadTodoContent(entry.task_id, targetEntity);
                     }
                 } else if (taskType === 'calendar' && typeof window.highlightCalendarEventById === 'function') {
-                    window.highlightCalendarEventById(n.task_id);
+                    window.highlightCalendarEventById(entry.task_id);
                 } else if (taskType === 'crontab' && typeof window.highlightCrontabById === 'function') {
-                    window.highlightCrontabById(n.task_id);
+                    window.highlightCrontabById(entry.task_id);
                     if (typeof loadCrontabContent === 'function') {
-                        loadCrontabContent(n.task_id, '');
+                        loadCrontabContent(entry.task_id, '');
                     }
                 }
             }, 300);
         }
 
-        // 2b. Even for project-type notifications, try to find the task in
+        // 2b. Even for project-type entries, try to find the task in
         //     calendar/todo/cron views and highlight it there too.
-        if (taskType === 'project' && n.task_id) {
+        if (taskType === 'project' && entry.task_id) {
             // Try each view in turn — the task may exist in any of them
             const tryHighlight = () => {
                 // Try todo list first
                 if (typeof window.highlightTodoById === 'function') {
-                    const todo = window.todos ? window.todos.find(t => t.id === n.task_id) : null;
+                    const todo = window.todos ? window.todos.find(t => t.id === entry.task_id) : null;
                     if (todo) {
                         const tabBtn = document.querySelector('.tab-button[data-tab="todo-tab"]');
                         if (tabBtn) tabBtn.click();
                         setTimeout(() => {
-                            window.highlightTodoById(n.task_id);
+                            window.highlightTodoById(entry.task_id);
                             if (typeof loadTodoContent === 'function') {
-                                loadTodoContent(n.task_id, targetEntity);
+                                loadTodoContent(entry.task_id, targetEntity);
                             }
                         }, 300);
                         return; // Found in todo — done
@@ -170,20 +163,20 @@
                     const tabBtn = document.querySelector('.tab-button[data-tab="calendar-tab"]');
                     if (tabBtn) tabBtn.click();
                     setTimeout(() => {
-                        window.highlightCalendarEventById(n.task_id);
+                        window.highlightCalendarEventById(entry.task_id);
                     }, 300);
                     return; // May or may not exist — we tried
                 }
                 // Try crontab
                 if (typeof window.highlightCrontabById === 'function') {
-                    const entry = window.crontabEntries ? window.crontabEntries.find(e => e.id === n.task_id) : null;
-                    if (entry) {
+                    const cronEntry = window.crontabEntries ? window.crontabEntries.find(e => e.id === entry.task_id) : null;
+                    if (cronEntry) {
                         const tabBtn = document.querySelector('.tab-button[data-tab="crontab-tab"]');
                         if (tabBtn) tabBtn.click();
                         setTimeout(() => {
-                            window.highlightCrontabById(n.task_id);
+                            window.highlightCrontabById(entry.task_id);
                             if (typeof loadCrontabContent === 'function') {
-                                loadCrontabContent(n.task_id, '');
+                                loadCrontabContent(entry.task_id, '');
                             }
                         }, 300);
                     }
@@ -193,28 +186,46 @@
             setTimeout(tryHighlight, 400);
         }
 
-        // 3. If this is an Entity dialogue notification, switch AI context to Entity mode
-        if (n.task_id === 'entity' && window.setAiContextMode) {
+        // 3. If this is an Entity dialogue entry, switch AI context to Entity mode
+        if (entry.task_id === 'entity' && window.setAiContextMode) {
             window.setAiContextMode('entity', '');
         }
 
         // 4. Navigate to the project in the canvas and highlight the block
-        if (n.task_id) {
+        if (entry.task_id) {
             // The canvas window is display:none below 3000px unless the
             // canvas-focus class is on <body>, so make sure it is visible
             // before asking the canvas to show this task.
             revealCanvasWindow();
             document.dispatchEvent(new CustomEvent('canvas-task-selected', {
                 detail: {
-                    taskId:     n.task_id,
+                    taskId:     entry.task_id,
                     entityPath: targetEntity,
-                    label:      n.label || 'agent',
-                    messageId:  n.message_id || '',
-                    jobId:      n.job_id || '',
+                    label:      entry.label || 'agent',
+                    messageId:  entry.message_id || '',
+                    jobId:      entry.job_id || '',
                     highlight:  true,
                 }
             }));
         }
+    }
+
+    window.losOpenProjectEntry = openProjectEntry;
+
+    // ── Click on a single notification ───────────────────────────────────
+    async function onNotifClick(n, row) {
+        // Mark it read locally
+        row.classList.remove('notif-unread');
+        row.classList.add('notif-read');
+
+        // Mark read on the server (fire-and-forget)
+        fetch(`/api/notifications/${encodeURIComponent(n.id)}/read`, { method: 'POST' })
+            .then(r => r.json())
+            .then(d => { if (d.unread !== undefined) setCount(d.unread); })
+            .catch(() => {});
+
+        // Switch entity, highlight the item and reveal the canvas block
+        openProjectEntry(n);
 
         // Close panel
         closePanel();
@@ -318,6 +329,11 @@
                     }));
                 }
             } catch (_) {}
+        });
+
+        es.addEventListener('flags', () => {
+            // Flagged-items dropdown listens for this and refreshes itself.
+            document.dispatchEvent(new CustomEvent('flags-changed'));
         });
 
         es.onerror = () => {

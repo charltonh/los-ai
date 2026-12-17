@@ -3432,9 +3432,20 @@ def api_append_project_history(task_id):
     # occur when both the browser streamDoneCallback and a server-side path
     # write the same response in quick succession).
     now = datetime.now(timezone.utc).isoformat()
+    flag_changed = False
     for msg in new_messages:
         if not isinstance(msg, dict):
             continue
+        # AI replies carry their flag intent as a trailing [[FLAG]] /
+        # [[FLAG: note]] marker — strip it and store `flagged` on the entry.
+        if msg.get('role') == 'assistant' and isinstance(msg.get('content'), str):
+            clean_content, was_flagged, flag_note = extract_flag_marker(msg['content'])
+            if was_flagged:
+                msg['content'] = clean_content
+                msg['flagged'] = True
+                if flag_note:
+                    msg['flag_note'] = flag_note
+                flag_changed = True
         # Deduplication check
         if history:
             last = history[-1]
@@ -3468,6 +3479,8 @@ def api_append_project_history(task_id):
         for msg in new_messages:
             if isinstance(msg, dict):
                 _push_to_project_subscribers(task_id, {'type': 'message', 'data': msg})
+        if flag_changed:
+            _push_flag_event(username)
         return jsonify({"success": True, "count": len(history)})
     except OSError as e:
         print(f"Error writing history for task {task_id}: {e}")
@@ -3516,18 +3529,27 @@ def api_agent_callback():
         except:
             history = []
 
+    # Agent callbacks may carry a trailing [[FLAG]] / [[FLAG: note]] marker.
+    clean_content, marker_flagged, flag_note = extract_flag_marker(message)
+
     msg = {
         'role': 'assistant',
         'label': 'agent_callback',
-        'content': message,
+        'content': clean_content if marker_flagged else message,
         'id': f"msg_{int(datetime.now().timestamp() * 1000)}_{uuid.uuid4().hex[:8]}",
         'timestamp': datetime.now(timezone.utc).isoformat()
     }
+    if marker_flagged:
+        msg['flagged'] = True
+        if flag_note:
+            msg['flag_note'] = flag_note
     history.append(msg)
 
     try:
         with open(history_file, 'w', encoding='utf-8') as f:
             json.dump(history, f, indent=2, ensure_ascii=False)
+        if marker_flagged:
+            _push_flag_event(session.get('username'))
         return jsonify({"success": True, "count": len(history)})
     except OSError as e:
         print(f"Error writing history for task {task_id}: {e}")
@@ -3679,10 +3701,13 @@ def api_flag_project_history_entry(task_id):
     if not isinstance(flagged, bool):
         return jsonify({"error": "flagged must be a boolean"}), 400
 
+    ids = data.get('ids')
+    if ids is not None and not isinstance(ids, list):
+        return jsonify({"error": "ids must be a list"}), 400
     message_id = data.get('id')
     index = data.get('index')
-    if not message_id and not isinstance(index, int):
-        return jsonify({"error": "id or index is required"}), 400
+    if not ids and not message_id and not isinstance(index, int):
+        return jsonify({"error": "id, ids or index is required"}), 400
 
     history_file = os.path.join(proj_dir, 'history.json')
     if not os.path.exists(history_file):
@@ -3697,25 +3722,35 @@ def api_flag_project_history_entry(task_id):
     if not isinstance(history, list):
         return jsonify({"error": "Invalid history format"}), 500
 
-    target = None
-    if message_id:
+    targets = []
+    if ids:
+        wanted = {str(v) for v in ids if v}
+        for entry in history:
+            if isinstance(entry, dict) and str(entry.get('id')) in wanted:
+                targets.append(entry)
+    elif message_id:
         for entry in history:
             if isinstance(entry, dict) and entry.get('id') == message_id:
-                target = entry
+                targets.append(entry)
                 break
-    if target is None and isinstance(index, int):
+    if not targets and isinstance(index, int):
         if 0 <= index < len(history) and isinstance(history[index], dict):
-            target = history[index]
+            targets.append(history[index])
 
-    if target is None:
+    if not targets:
         return jsonify({"error": "History entry not found"}), 404
 
-    # Keep the flag only while it is set so unflagged entries retain their
-    # original shape.  The canvas treats a missing field as "not flagged".
-    if flagged:
-        target['flagged'] = True
-    else:
-        target.pop('flagged', None)
+    note = data.get('note')
+    for target in targets:
+        # Keep the flag only while it is set so unflagged entries retain their
+        # original shape.  The canvas treats a missing field as "not flagged".
+        if flagged:
+            target['flagged'] = True
+            if note:
+                target['flag_note'] = str(note)
+        else:
+            target.pop('flagged', None)
+            target.pop('flag_note', None)
 
     try:
         with open(history_file, 'w', encoding='utf-8') as f:
@@ -3723,7 +3758,13 @@ def api_flag_project_history_entry(task_id):
     except OSError as e:
         return jsonify({"error": f"Failed to write history: {e}"}), 500
 
-    return jsonify({"success": True, "flagged": flagged, "id": target.get('id')})
+    _push_flag_event(session.get('username'))
+    return jsonify({
+        "success": True,
+        "flagged": flagged,
+        "ids": [t.get('id') for t in targets],
+        "id": targets[0].get('id'),
+    })
 
 
 # --- Project token, agent report, per-project SSE, and job endpoints ---
@@ -3844,6 +3885,13 @@ def api_project_report(task_id):
     if not content:
         return jsonify({"error": "Missing 'content' field"}), 400
 
+    # A trailing [[FLAG]] / [[FLAG: note]] marker (or an explicit
+    # "flagged": true field) marks the reply as a user action item.
+    clean_content, marker_flagged, flag_note = extract_flag_marker(content)
+    want_flag = (data.get('flagged') is True) or marker_flagged
+    if marker_flagged:
+        content = clean_content
+
     role   = data.get('role', 'assistant')
     label  = data.get('label', 'agent')
     job_id = data.get('job_id')
@@ -3869,6 +3917,10 @@ def api_project_report(task_id):
     }
     if job_id:
         msg['job_id'] = job_id
+    if want_flag:
+        msg['flagged'] = True
+        if flag_note:
+            msg['flag_note'] = flag_note
 
     history.append(msg)
 
@@ -3887,9 +3939,12 @@ def api_project_report(task_id):
 
     # --- Fan-out to live project SSE subscribers ---
     _push_to_project_subscribers(task_id, {'type': 'message', 'data': msg})
+    if want_flag:
+        _push_flag_event(username)
 
-    print(f"[report] task={task_id} user={username} job={job_id} status={status} len={len(content)}")
-    return jsonify({"success": True, "message_id": msg['id'], "history_count": len(history)})
+    print(f"[report] task={task_id} user={username} job={job_id} status={status} len={len(content)} flagged={want_flag}")
+    return jsonify({"success": True, "message_id": msg['id'],
+                    "history_count": len(history), "flagged": want_flag})
 
 
 @app.route('/api/project/<task_id>/events', methods=['GET'])
@@ -4139,6 +4194,13 @@ def api_agent_webhook(task_id):
     if not content:
         content = json.dumps(payload)[:2000]  # fallback: store raw JSON
 
+    # Agent callbacks may end the message with [[FLAG]] / [[FLAG: note]];
+    # strip it and flag the stored history entry instead.
+    clean_content, marker_flagged, flag_note = extract_flag_marker(content)
+    want_flag = marker_flagged or (isinstance(payload, dict) and payload.get('flagged') is True)
+    if marker_flagged:
+        content = clean_content
+
     # Resolve which agent produced this callback — see _resolve_agent_label for
     # the ladder.  Nothing here hardcodes an agent, provider or profile name.
     label_hint = request.args.get('label', '').strip()
@@ -4171,6 +4233,10 @@ def api_agent_webhook(task_id):
     }
     if job_id:
         msg['job_id'] = job_id
+    if want_flag:
+        msg['flagged'] = True
+        if flag_note:
+            msg['flag_note'] = flag_note
 
     history.append(msg)
     try:
@@ -4204,10 +4270,342 @@ def api_agent_webhook(task_id):
         'read':        False,
     }
     _add_notification(username, notif)
+    if want_flag:
+        _push_flag_event(username)
 
     print(f"[webhook] task={task_id} user={username} job={job_id} "
-          f"label={notif_label} ({label_source}) len={len(content)}")
-    return jsonify({"success": True, "message_id": msg['id']})
+          f"label={notif_label} ({label_source}) len={len(content)} flagged={want_flag}")
+    return jsonify({"success": True, "message_id": msg['id'], "flagged": want_flag})
+
+
+# --- Flagged action-item helpers ---
+
+# Marker a model/agent appends to its reply to flag it as an action item:
+#   [[FLAG]]   or   [[FLAG: short note]]
+_FLAG_MARKER_RE = re.compile(
+    r'^[ \t]*\[\[FLAG(?::[ \t]*(.*?))?\]\][ \t]*$',
+    re.IGNORECASE | re.MULTILINE)
+
+
+def extract_flag_marker(content):
+    """Strip an AI flag marker from a response.
+
+    Models and agents flag a reply as something the user must act on by
+    ending it with a line ``[[FLAG]]`` (optionally ``[[FLAG: short note]]``).
+    Returns (clean_content, flagged, note); unflagged content is returned
+    untouched.
+    """
+    if not content or '[[flag' not in str(content).lower():
+        return content, False, ''
+    match = _FLAG_MARKER_RE.search(content)
+    if not match:
+        return content, False, ''
+    note = (match.group(1) or '').strip()
+    clean = _FLAG_MARKER_RE.sub('', content).strip()
+    return clean, True, note
+
+
+def _rel_path_under(abs_path, user_root):
+    """Relative path of abs_path under user_root ('' for the root itself)."""
+    try:
+        rel = os.path.relpath(abs_path, user_root)
+    except ValueError:
+        return ''
+    return '' if rel == '.' else rel.replace(os.sep, '/')
+
+
+def _read_entity_weights(user_root):
+    """Return {entity_rel_path: effective_weight} for the agenda tree.
+
+    Weights come from each entity's ``entities`` file (``name [weight]`` per
+    line, default 100). A sub-entity inherits its parent's importance: the
+    effective weight is the parent's effective weight times its own declared
+    weight over 100, so root and undeclared entities are neutral at 100.
+    """
+    weights = {'': 100.0}
+
+    def _walk(entity_abs, rel_path, effective):
+        entities_file = os.path.join(entity_abs, 'entities')
+        if not os.path.isfile(entities_file):
+            return
+        try:
+            with open(entities_file, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
+        except OSError:
+            return
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            parts = line.split()
+            name = parts[0]
+            if not ALLOWED_ENTITY_NAME_REGEX.match(name):
+                continue
+            declared = 100.0
+            if len(parts) > 1:
+                try:
+                    declared = float(parts[1])
+                except (ValueError, TypeError):
+                    declared = 100.0
+            child_abs = os.path.join(entity_abs, name)
+            if not os.path.isdir(child_abs):
+                continue
+            child_rel = f"{rel_path}/{name}" if rel_path else name
+            child_eff = effective * declared / 100.0
+            weights[child_rel] = child_eff
+            _walk(child_abs, child_rel, child_eff)
+
+    if user_root and os.path.isdir(user_root):
+        _walk(user_root, '', 100.0)
+    return weights
+
+
+def _load_item_metadata(user_root):
+    """Build {task_id: metadata} from todo, calendar and cron data.
+
+    Used to enrich the flagged-items list with each item's title, date and
+    priority. First match wins; ids are unique per item type in practice.
+    """
+    items = {}
+
+    def _put(task_id, **meta):
+        if task_id and task_id not in items:
+            items[task_id] = meta
+
+    # Todos — data/todo/todo (open) and data/todo/done (finished)
+    for todo_dir in find_data_dirs_recursively(user_root, 'todo'):
+        entity_rel = _rel_path_under(os.path.normpath(os.path.join(todo_dir, '..', '..')), user_root)
+        for fname in ('todo', 'done'):
+            fpath = os.path.join(todo_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            try:
+                with open(fpath, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict) or not obj.get('id'):
+                            continue
+                        date_val = obj.get('deadline') or obj.get('created_at') or ''
+                        _put(str(obj['id']),
+                             task_type='todo',
+                             title=str(obj.get('text') or ''),
+                             date=str(date_val),
+                             priority=obj.get('priority'),
+                             status=str(obj.get('status') or ''),
+                             entity_path=entity_rel)
+            except OSError:
+                pass
+
+    # Calendar events — data/calendar/YYYY/MMDD (one JSON object per line)
+    for cal_dir in find_data_dirs_recursively(user_root, 'calendar'):
+        entity_rel = _rel_path_under(os.path.normpath(os.path.join(cal_dir, '..', '..')), user_root)
+        try:
+            entries = os.listdir(cal_dir)
+        except OSError:
+            continue
+        for year in entries:
+            year_path = os.path.join(cal_dir, year)
+            if not (os.path.isdir(year_path) and year.isdigit()):
+                continue
+            try:
+                day_files = os.listdir(year_path)
+            except OSError:
+                continue
+            for day_file in day_files:
+                fpath = os.path.join(year_path, day_file)
+                if not os.path.isfile(fpath):
+                    continue
+                try:
+                    with open(fpath, 'r', encoding='utf-8') as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                ev = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(ev, dict) or not ev.get('id'):
+                                continue
+                            ext = ev.get('extendedProps') if isinstance(ev.get('extendedProps'), dict) else {}
+                            is_cron = ext.get('source') == 'cron'
+                            _put(str(ev['id']),
+                                 task_type='crontab' if is_cron else 'calendar',
+                                 title=str(ev.get('title') or ext.get('description') or ''),
+                                 date=str(ev.get('start') or ''),
+                                 priority=None,
+                                 status=str(ext.get('status') or ''),
+                                 entity_path=entity_rel,
+                                 cron_id=str(ext.get('cron_id') or ''))
+                except OSError:
+                    pass
+
+    # Cron entries — data/cron/* (base ids; calendar occurrences are prefixed)
+    for cron_dir in find_data_dirs_recursively(user_root, 'cron'):
+        entity_rel = _rel_path_under(os.path.normpath(os.path.join(cron_dir, '..', '..')), user_root)
+        for entry in read_all_cron_entries_from_dir(cron_dir):
+            cron_id = entry.get('id')
+            if not cron_id:
+                continue
+            _put(str(cron_id),
+                 task_type='crontab',
+                 title=str(entry.get('title') or ''),
+                 date='',
+                 priority=None,
+                 status='enabled' if entry.get('enabled', True) else 'disabled',
+                 entity_path=entity_rel,
+                 cron_id=str(cron_id))
+    return items
+
+
+def _flag_snippet(text, limit=140):
+    """Single-line preview of a flagged message body."""
+    if not text:
+        return ''
+    flat = re.sub(r'\s+', ' ', str(text)).strip()
+    return flat[:limit] + ('…' if len(flat) > limit else '')
+
+
+def _scan_flagged_items(user_root):
+    """Collect every flagged history entry across the user's agenda tree.
+
+    Ordered by item date (soonest first, undated last), then todo priority
+    (0 is highest), then effective subentity weight (higher first), then most
+    recently flagged.
+    """
+    if not user_root or not os.path.isdir(user_root):
+        return []
+
+    weights = _read_entity_weights(user_root)
+    item_meta = _load_item_metadata(user_root)
+    cron_base_ids = [tid for tid, meta in item_meta.items()
+                     if meta.get('task_type') == 'crontab']
+    items = []
+
+    for dirpath, dirnames, _filenames in os.walk(user_root):
+        dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+        # Project dirs live at <entity>/data/project/<task_id>/history.json
+        if (os.path.basename(dirpath) != 'project'
+                or os.path.basename(os.path.dirname(dirpath)) != 'data'):
+            continue
+        task_dirs = list(dirnames)
+        dirnames[:] = []  # no need to descend into project dirs
+        entity_dir = os.path.dirname(os.path.dirname(dirpath))
+        entity_rel = _rel_path_under(entity_dir, user_root)
+        entity_weight = weights.get(entity_rel, 100.0)
+
+        for task_id in task_dirs:
+            history_file = os.path.join(dirpath, task_id, 'history.json')
+            if not os.path.isfile(history_file):
+                continue
+            try:
+                with open(history_file, 'r', encoding='utf-8') as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            if '"flagged"' not in raw:
+                continue
+            try:
+                history = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(history, list):
+                continue
+
+            meta = item_meta.get(str(task_id))
+            if meta is None and str(task_id).startswith('cron_'):
+                # Occurrence ids look like cron_<base-id>_<YYYYMMDD>.
+                for base_id in cron_base_ids:
+                    if str(task_id).startswith(base_id + '_'):
+                        meta = item_meta.get(base_id)
+                        if meta and not meta.get('date'):
+                            # The occurrence date is the trailing YYYYMMDD.
+                            tail = str(task_id)[len(base_id) + 1:]
+                            if re.match(r'^\d{8}$', tail):
+                                meta = dict(meta)
+                                meta['date'] = f"{tail[0:4]}-{tail[4:6]}-{tail[6:8]}"
+                        break
+
+            title = (meta or {}).get('title') or ''
+            if not title:
+                notes_file = os.path.join(dirpath, task_id, 'notes')
+                try:
+                    with open(notes_file, 'r', encoding='utf-8') as nf:
+                        for line in nf:
+                            if line.strip():
+                                title = line.strip()
+                                break
+                except OSError:
+                    pass
+
+            task_type = (meta or {}).get('task_type')
+            if not task_type:
+                tid = str(task_id)
+                if tid.startswith('todo_'):
+                    task_type = 'todo'
+                elif tid.startswith('cron_'):
+                    task_type = 'crontab'
+                elif tid.startswith('cal_'):
+                    task_type = 'calendar'
+                elif tid == 'entity':
+                    task_type = 'entity'
+                else:
+                    task_type = 'project'
+            if not title:
+                title = 'Entity dialogue' if task_type == 'entity' else str(task_id)
+
+            for entry in history:
+                if not isinstance(entry, dict) or not entry.get('flagged'):
+                    continue
+                priority = (meta or {}).get('priority')
+                try:
+                    priority_val = float(priority) if priority is not None else None
+                except (ValueError, TypeError):
+                    priority_val = None
+                flag_note = str(entry.get('flag_note') or '')
+                snippet = flag_note or _flag_snippet(entry.get('content'))
+                items.append({
+                    'message_id':    entry.get('id') or '',
+                    'task_id':       str(task_id),
+                    'entity_path':   entity_rel,
+                    'task_type':     task_type,
+                    'title':         title,
+                    'snippet':       snippet,
+                    'flag_note':     flag_note,
+                    'label':         entry.get('label') or '',
+                    'flagged_at':    entry.get('timestamp') or '',
+                    'date':          (meta or {}).get('date') or '',
+                    'priority':      priority_val,
+                    'status':        (meta or {}).get('status') or '',
+                    'entity_weight': entity_weight,
+                    '_priority_sort': priority_val if priority_val is not None else 10.0,
+                    '_date_sort': (meta or {}).get('date') or '9999-12-31T23:59:59',
+                })
+
+    # Stable sorts, least-significant key first: flagged_at desc,
+    # subentity weight desc, todo priority asc, item date asc.
+    items.sort(key=lambda it: it.get('flagged_at') or '', reverse=True)
+    items.sort(key=lambda it: -it.get('entity_weight', 100.0))
+    items.sort(key=lambda it: it.get('_priority_sort', 10.0))
+    items.sort(key=lambda it: it.get('_date_sort') or '9999-12-31T23:59:59')
+
+    for it in items:
+        it.pop('_priority_sort', None)
+        it.pop('_date_sort', None)
+    return items
+
+
+def _push_flag_event(username):
+    """Tell the user's browsers that their flagged items changed."""
+    if not username:
+        return
+    _push_user_notification(username, {'type': 'flags', 'data': {'changed': True}})
 
 
 # --- Notification API endpoints ---
@@ -4306,6 +4704,24 @@ def api_notification_events():
             'Connection':        'close',
         }
     )
+
+
+# --- Flagged items API ---
+
+@app.route('/api/flagged', methods=['GET'])
+@login_required
+def api_get_flagged():
+    """List every flagged conversation entry across the user's agenda.
+
+    Ordered by item date (soonest first, undated last), then todo priority
+    (0 is highest), then effective subentity weight (higher first), then most
+    recently flagged. Powers the flag dropdown next to the bell.
+    """
+    user_root = get_user_root_path()
+    if not user_root:
+        return jsonify({"error": "Could not determine user root path"}), 500
+    items = _scan_flagged_items(user_root)
+    return jsonify({"items": items, "count": len(items)})
 
 
 # --- Enhanced AI Config API (with type/icon from aiconfig files) ---
@@ -4477,7 +4893,11 @@ def _run_aicall_streaming(stream_id, aicall_path, label, prompt, username, timeo
 
     Env vars set for the subprocess control system-prompt assembly in aicall.py:
       LOS_CONTEXT_MODE         – 'task', 'entity', or 'none' (UI-supplied; default 'task')
-      LOS_ENTITY_REL_PATH      – when context_mode='entity', the relative entity path
+      LOS_ENTITY_REL_PATH      – relative entity path for the permanent
+                                 identity/omni/goals block ('' = user root).
+                                 Exported for every mode, not just 'entity',
+                                 because the entity context is always in the
+                                 system prompt.
       LOS_SKIP_TASKS_DUMP      – 1 → omit the full agenda-wide CURRENT TASKS section
       LOS_SKIP_MEMORY_CONTEXT  – 1 → omit the memory-based RECENT CONVERSATION block
       LOS_HISTORY_LIMIT        – how many conversation blocks (prompt + response) to
@@ -4550,8 +4970,17 @@ def _run_aicall_streaming(stream_id, aicall_path, label, prompt, username, timeo
         # prior turns to the LLM so it has the context shown in the canvas.
         'LOS_HISTORY_FILE': (os.path.join(proj_dir, 'history.json') if proj_dir else ''),
     }
-    if context_mode == 'entity' and entity_path is not None:
+    # Entity context: aicall.py includes the active entity's identity/omni/
+    # goals (read fresh when the prompt is built), whatever the context mode.
+    # Task mode sends the task's entity path, entity mode the selected entity,
+    # and None falls back to the agenda selection the UI sends.  When this is
+    # not exported at all (cron/CLI/WhatsApp), aicall.py falls back to the
+    # label's `entity=` line in .config and finally to the user-root entity.
+    if entity_path is not None:
         env['LOS_ENTITY_REL_PATH'] = entity_path
+    else:
+        # Do not inherit a stale value from the server's own environment.
+        env.pop('LOS_ENTITY_REL_PATH', None)
 
     try:
         proc = subprocess.Popen(
@@ -4628,6 +5057,7 @@ def _run_aicall_streaming(stream_id, aicall_path, label, prompt, username, timeo
                         pending_data = json.load(f)
                     pending_msg = pending_data.get('message', '')
                     if pending_msg:
+                        pending_msg, pending_flagged, pending_note = extract_flag_marker(pending_msg)
                         # Write directly to history (no HTTP round-trip needed)
                         history_file = os.path.join(proj_dir, 'history.json')
                         history = []
@@ -4646,6 +5076,10 @@ def _run_aicall_streaming(stream_id, aicall_path, label, prompt, username, timeo
                             'job_id':    job_id,
                             'timestamp': now_str,
                         }
+                        if pending_flagged:
+                            pending_msg_obj['flagged'] = True
+                            if pending_note:
+                                pending_msg_obj['flag_note'] = pending_note
                         history.append(pending_msg_obj)
                         with open(history_file, 'w', encoding='utf-8') as f:
                             json.dump(history, f, indent=2, ensure_ascii=False)
@@ -4653,6 +5087,8 @@ def _run_aicall_streaming(stream_id, aicall_path, label, prompt, username, timeo
                             'type': 'message',
                             'data': pending_msg_obj
                         })
+                        if pending_flagged:
+                            _push_flag_event(username)
                     os.remove(pending_file)
                 except Exception as e:
                     print(f"[stream] Error consuming pending agent file: {e}")

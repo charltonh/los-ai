@@ -621,6 +621,14 @@ def use_tool(tool_name):
             whatsapp_response = requests.post(
                 f"http://127.0.0.1:{_wa_port}/tools/whatsapp_send", json=data)
             if whatsapp_response.status_code == 200:
+                try:
+                    wa_json = whatsapp_response.json()
+                except ValueError:
+                    wa_json = {}
+                # The whatsapp_mcp server reports delivery failures in the
+                # JSON body; don't treat HTTP 200 alone as success.
+                if wa_json.get("error"):
+                    return jsonify({"error": f"Failed to send WhatsApp message: {wa_json['error']}"}), 502
                 return jsonify({"result": f"WhatsApp message sent to {recipient_number}: {message}"})
             else:
                 return jsonify({"error": f"Failed to send WhatsApp message: {whatsapp_response.text}"}), 500

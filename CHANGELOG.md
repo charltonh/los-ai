@@ -1,6 +1,17 @@
 
 # Changelog
 
+
+## [1.0.7] - 2026-12-17
+### Added
+- Flagged feature
+- AI/agent replies can flag themselves
+### Changed
+- Prompting fixes and include identity, omni, and goals
+### Fixed
+- Oversize pull fixes.
+
+
 ## [1.0.6] - 2026-12-02
 ### Added
 - Conversation-block headers: the role icon is now clickable to flag an entry as an action item (stored as a `flagged` field in `history.json`); clicking again clears the flag with a temporary green check
