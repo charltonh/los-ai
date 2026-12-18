@@ -1020,6 +1020,31 @@ body.sidebar-visible .dashboard {
     body.canvas-focus-mode #additional-window {
         display: none;
     }
+
+    /* 4K+ resolution with task-focus mode active ("focus on selected task"):
+       mirror the <3000px canvas-focus layout — keep the canvas visible and
+       slide the main view (calendar/todo/agenda tree) off the left edge so
+       only Task Editor + AI + Canvas occupy the width. */
+    #main-view-window {
+        transition: transform 0.35s ease, opacity 0.25s ease;
+    }
+
+    body.task-focus-mode .dashboard {
+        grid-template-columns: 0fr 1fr 1.2fr;
+    }
+
+    body.task-focus-mode #additional-window {
+        display: flex;
+    }
+
+    body.task-focus-mode #main-view-window {
+        /* Slide the calendar/agenda off the left edge */
+        transform: translateX(-120%);
+        opacity: 0;
+        pointer-events: none;
+        min-width: 0 !important; /* override .window min-width so the column truly collapses */
+        overflow: hidden;
+    }
 }
 
 @media (max-width: 1200px) {
@@ -3482,14 +3507,34 @@ body.dark-theme .canvas-title-project {
     background: rgba(74, 111, 165, 0.08);
 }
 
+/* Role icon — Font Awesome vector glyph (head / flag / check) instead of an
+   emoji. Emoji relied on the OS emoji font and rendered too small to see in
+   the 1080p (<3000px) canvas render; the vector icon stays crisp at every
+   resolution. Sized in rem so it scales with the UI font setting. */
 .canvas-pair-role-icon {
     flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.35rem;
+    height: 1.35rem;
     font-size: 0.9rem;
     line-height: 1;
-    padding: 0 1px;
+    padding: 0;
     border-radius: 4px;
+    color: var(--primary-color, #4a6fa5);
     cursor: pointer;
     transition: transform 0.12s ease, background 0.15s ease;
+}
+
+/* Compact version for the HD/Full HD render (same <3000px breakpoint the
+   dashboard layout uses) so the smaller canvas blocks stay compact. */
+@media (max-width: 2999px) {
+    .canvas-pair-role-icon {
+        width: 1.2rem;
+        height: 1.2rem;
+        font-size: 0.8rem;
+    }
 }
 
 .canvas-pair-role-icon:hover {
@@ -3504,12 +3549,14 @@ body.dark-theme .canvas-title-project {
 
 /* Red flag: this conversation block is bookmarked as an action item */
 .canvas-pair-role-icon-flagged {
+    color: #e53935;
     filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.35));
 }
 
 /* Brief green-check confirmation after a flag is cleared (3 s, matches
    FLAG_CONFIRM_MS in canvas.js) */
 .canvas-pair-role-icon-confirm {
+    color: var(--accent-color, #47b881);
     animation: canvas-flag-confirm 3s ease-out 1;
 }
 
@@ -3748,8 +3795,9 @@ body.dark-theme .canvas-delete-btn:hover {
 .canvas-toggle-btn:hover { background: rgba(0,0,0,0.08); }
 body.dark-theme .canvas-toggle-btn:hover { background: rgba(255,255,255,0.1); }
 
-/* Active state highlight when canvas-focus mode is engaged */
-body.canvas-focus-mode .canvas-toggle-btn {
+/* Active state highlight when canvas-focus / task-focus mode is engaged */
+body.canvas-focus-mode .canvas-toggle-btn,
+body.task-focus-mode .canvas-toggle-btn {
     background: rgba(72, 187, 120, 0.25);
     box-shadow: inset 0 0 0 1px var(--accent-color);
 }

@@ -2,6 +2,14 @@
 # Changelog
 
 
+## [1.0.8] - 2026-12-18
+### Added
+- Focus view added to view toggle
+### Fixed
+- 1080p view icons fix
+- Stale ssl server check
+
+
 ## [1.0.7] - 2026-12-17
 ### Added
 - Flagged feature

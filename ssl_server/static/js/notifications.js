@@ -246,13 +246,21 @@
 
     // ── Reveal the canvas window ──────────────────────────────────────────
     // Below 3000px #additional-window is display:none unless the body carries
-    // the canvas-focus-mode class (toggled by the header button).  Clicking a
-    // notification should always show the canvas, so switch it on when hidden.
+    // the canvas-focus-mode class (toggled by the header button).  At 4K+ the
+    // canvas is visible by default and canvas-focus-mode HIDES it, while
+    // task-focus-mode shows the task-focused layout (Editor/AI + Canvas).
+    // Clicking a notification should always show the canvas, so switch to the
+    // appropriate mode when it is hidden.
     function revealCanvasWindow() {
         const canvasWindow = document.getElementById('additional-window');
         if (!canvasWindow) return;
         if (window.getComputedStyle(canvasWindow).display === 'none') {
-            document.body.classList.add('canvas-focus-mode');
+            if (window.matchMedia('(min-width: 3000px)').matches) {
+                document.body.classList.remove('canvas-focus-mode');
+                document.body.classList.add('task-focus-mode');
+            } else {
+                document.body.classList.add('canvas-focus-mode');
+            }
             // Let FullCalendar / other listeners re-measure the layout
             window.dispatchEvent(new Event('resize'));
         }

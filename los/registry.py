@@ -21,7 +21,7 @@ class Service(object):
     def __init__(self, name, title, cwd, script, config_prefix,
                  python=None, args=(), env=None, health_port_key=None,
                  health_path=None, depends_on=(), optional=False,
-                 group="core"):
+                 group="core", tls=False):
         self.name = name
         self.title = title
         self.cwd = cwd
@@ -35,6 +35,7 @@ class Service(object):
         self.depends_on = list(depends_on)
         self.optional = optional
         self.group = group
+        self.tls = tls
 
     # ── Config helpers ──────────────────────────────────────────────
     def setting(self, cfg, key, default=None):
@@ -180,6 +181,8 @@ SERVICES = [
         config_prefix="services.ssl_server",
         python=_ssl_python,
         health_port_key="services.ssl_server.port",
+        health_path="/",
+        tls=True,
         depends_on=["action_mcp"],
         env={
             "LOS_WEB_HOST": "services.ssl_server.host",

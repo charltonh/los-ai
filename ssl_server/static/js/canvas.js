@@ -42,6 +42,13 @@
     // role icon returns to the blue person.
     const FLAG_CONFIRM_MS = 3000;
 
+    // Role-icon glyphs — Font Awesome vector icons rather than emoji so they
+    // render identically at 1080p and 4K. Emoji depend on the OS emoji font
+    // and shrank to unreadable specks in the smaller (<3000px) canvas render.
+    const ROLE_ICON_USER  = '<i class="fas fa-user"></i>';
+    const ROLE_ICON_FLAG  = '<i class="fas fa-flag"></i>';
+    const ROLE_ICON_CHECK = '<i class="fas fa-check"></i>';
+
     // --- DOM ---
     const canvasWindow  = document.getElementById('additional-window');
     const canvasTitle   = document.getElementById('canvas-title');
@@ -378,8 +385,8 @@
                 ? ('Flagged' + (flagNote ? ': ' + flagNote : '') + ' — click to clear')
                 : 'Flag this action item';
             const roleIcon  = isFlagged
-                ? `<span class="canvas-pair-role-icon canvas-pair-role-icon-flagged" role="button" tabindex="0" title="${escAttr(flagTitle)}">🚩</span>`
-                : `<span class="canvas-pair-role-icon" role="button" tabindex="0" title="Flag this action item">👤</span>`;
+                ? `<span class="canvas-pair-role-icon canvas-pair-role-icon-flagged" role="button" tabindex="0" title="${escAttr(flagTitle)}">${ROLE_ICON_FLAG}</span>`
+                : `<span class="canvas-pair-role-icon" role="button" tabindex="0" title="Flag this action item">${ROLE_ICON_USER}</span>`;
 
             // ── Header (always visible, clickable if there's a response) ──
             // When expanded with a user prompt, show the full prompt in the header
@@ -568,13 +575,13 @@
         iconEl.classList.remove('canvas-pair-role-icon-confirm');
 
         if (flagged) {
-            iconEl.textContent = '🚩';
+            iconEl.innerHTML = ROLE_ICON_FLAG;
             iconEl.title = 'Flagged — click to clear';
             return;
         }
 
         if (opts.confirm) {
-            iconEl.textContent = '✅';
+            iconEl.innerHTML = ROLE_ICON_CHECK;
             iconEl.title = 'Flag cleared';
             iconEl.classList.add('canvas-pair-role-icon-confirm');
             iconEl._flagConfirmTimer = window.setTimeout(function() {
@@ -583,13 +590,13 @@
                 // already shows the blue person, so there is nothing to do.
                 if (!iconEl.isConnected) return;
                 iconEl.classList.remove('canvas-pair-role-icon-confirm');
-                iconEl.textContent = '👤';
+                iconEl.innerHTML = ROLE_ICON_USER;
                 iconEl.title = 'Flag this action item';
             }, FLAG_CONFIRM_MS);
             return;
         }
 
-        iconEl.textContent = '👤';
+        iconEl.innerHTML = ROLE_ICON_USER;
         iconEl.title = 'Flag this action item';
     }
 

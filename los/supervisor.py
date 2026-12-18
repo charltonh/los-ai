@@ -9,13 +9,42 @@ There is no systemd or OpenRC dependency: the supervisor is the init
 system for LOS, which keeps it identical on every distro.
 """
 
+import http.client
 import os
 import signal
+import ssl
 import subprocess
 import threading
 import time
 
 from . import config, logrotate, paths, process, registry, report, ui
+
+
+def _http_probe(host, port, path="/", tls=False, timeout=5):
+    """True when host:port answers with an HTTP response of any status."""
+    target = "127.0.0.1" if host in ("0.0.0.0", "", None) else host
+    conn = None
+    try:
+        if tls:
+            # Services use self-signed certificates (CN=localhost) and are
+            # probed over loopback, so verification would always fail.
+            context = ssl._create_unverified_context()
+            conn = http.client.HTTPSConnection(
+                target, int(port), timeout=timeout, context=context)
+        else:
+            conn = http.client.HTTPConnection(target, int(port), timeout=timeout)
+        conn.request("GET", path or "/")
+        resp = conn.getresponse()
+        resp.read(1024)
+        return resp.status < 500
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 class Child(object):
@@ -31,6 +60,9 @@ class Child(object):
         self.next_try = 0
         self.state = "stopped"     # stopped|starting|running|failed|disabled
         self.last_error = ""
+        self.health_failures = 0
+        self.probe = None
+        self.next_probe = 0
 
     @property
     def name(self):
@@ -67,6 +99,12 @@ def human_uptime(seconds):
 
 class Gateway(object):
     """Supervises the configured set of services."""
+
+    # Quiet liveness probe: an HTTP GET every interval; a service that misses
+    # this many consecutive probes is stopped and restarted like a crash.
+    HEALTH_INTERVAL = 60
+    HEALTH_TIMEOUT = 5
+    HEALTH_FAILURES = 3
 
     def __init__(self, cfg, services=None, verbose=True):
         self.cfg = cfg
@@ -147,6 +185,9 @@ class Gateway(object):
         )
 
         child.state = "starting"
+        child.health_failures = 0
+        child.probe = None
+        child.next_probe = 0
         if not quiet:
             ui.step("starting %s%s" % (
                 svc.title, " (port %s)" % port if port else ""))
@@ -174,6 +215,7 @@ class Gateway(object):
             return False
 
         child.state = "running"
+        child.next_probe = time.time() + self.HEALTH_INTERVAL
         if not quiet:
             ui.ok("%s ready (pid %d)" % (svc.title, child.popen.pid))
         return True
@@ -302,6 +344,9 @@ class Gateway(object):
         process.remove_pid(svc.pid_path())
         child.popen = None
         child.started_at = None
+        child.health_failures = 0
+        child.probe = None
+        child.next_probe = 0
         if child.state != "disabled":
             child.state = "stopped"
         return True
@@ -362,12 +407,90 @@ class Gateway(object):
             child.log_fh = None
         child.popen = None
         child.started_at = None
+        child.health_failures = 0
+        child.probe = None
+        child.next_probe = 0
 
         ui.warn("%s exited (code %s)" % (svc.title, code))
 
         if not self._may_restart(child):
             child.state = "failed"
             child.last_error = "exited with code %s; restart limit reached" % code
+            ui.error("%s will not be restarted — fix it and run "
+                     "`los restart %s`" % (svc.title, svc.name))
+            return
+
+        child.restart_times.append(time.time())
+        child.restarts += 1
+        delay = self._backoff(child)
+        child.next_try = time.time() + delay
+        child.state = "waiting"
+        ui.info("restarting %s in %ds (attempt %d)"
+                % (svc.title, delay, child.restarts))
+
+    # ── Liveness probe ──────────────────────────────────────────────
+    def _health_step(self, child):
+        """Quietly confirm a running service still answers requests.
+
+        A process can stay alive with its socket still listening while its
+        request handling is wedged — popen.poll() will never see that.  The
+        probe runs in a background thread so a hung connect cannot stall the
+        supervision loop; after HEALTH_FAILURES consecutive misses the child
+        is stopped and restarted like a crash.
+        """
+        svc = child.service
+        if child.state != "running" or not child.alive():
+            return
+        port = svc.port(self.cfg)
+        if not port or not svc.health_path:
+            return
+
+        now = time.time()
+        probe = child.probe
+        if probe is not None:
+            if probe["result"] is None:
+                if now - probe["started"] < self.HEALTH_TIMEOUT * 2 + 5:
+                    return          # still in flight
+                probe["result"] = (False, "probe timed out")
+            child.probe = None
+            if probe["pid"] == child.pid:
+                if probe["result"][0]:
+                    child.health_failures = 0
+                else:
+                    child.health_failures += 1
+                    if child.health_failures >= self.HEALTH_FAILURES:
+                        self._handle_unresponsive(child, probe["result"][1])
+                        return
+
+        if child.probe is not None or now < child.next_probe:
+            return
+        child.next_probe = now + self.HEALTH_INTERVAL
+        host = svc.setting(self.cfg, "host", "127.0.0.1")
+        probe = {"pid": child.pid, "started": now, "result": None}
+        child.probe = probe
+
+        def _probe():
+            ok = _http_probe(host, port, svc.health_path,
+                             getattr(svc, "tls", False), self.HEALTH_TIMEOUT)
+            probe["result"] = (ok, "port %s did not answer" % port)
+
+        try:
+            threading.Thread(target=_probe, name="los-health-%s" % svc.name,
+                             daemon=True).start()
+        except Exception:
+            probe["result"] = (False, "could not start probe")
+
+    def _handle_unresponsive(self, child, detail):
+        """Stop a wedged service and schedule a restart."""
+        svc = child.service
+        child.health_failures = 0
+        ui.warn("%s is not answering (%s) — restarting" % (svc.title, detail))
+        self.stop_child(child, quiet=True)
+        child.last_error = detail
+
+        if not self._may_restart(child):
+            child.state = "failed"
+            child.last_error = "%s; restart limit reached" % detail
             ui.error("%s will not be restarted — fix it and run "
                      "`los restart %s`" % (svc.title, svc.name))
             return
@@ -397,6 +520,7 @@ class Gateway(object):
 
             if child.alive():
                 self._rotate_live(child)
+                self._health_step(child)
 
         self._rotate_own_log()
 

@@ -181,33 +181,85 @@ function applyFontSize(px) {
 }
 
 // ─── Canvas Focus Toggle ─────────────────────────────────────────────────────
-// Toggles a body class that the CSS uses to either:
-//   - <3000px: reveal the hidden canvas window and slide the main view off the left
-//   - >=3000px: hide the normally-visible canvas so other windows expand
+// Toggles body classes that the CSS uses to control the visible windows:
+//   - <3000px: canvas-focus-mode reveals the hidden canvas window and slides
+//              the main view off the left (Task Editor + AI + Canvas)
+//   - >=3000px: the button cycles through three layouts:
+//       (none)            → Main view + Editor/AI + Canvas
+//       canvas-focus-mode → hide the canvas (Main view + Editor/AI)
+//       task-focus-mode   → "focus on selected task": hide the main view
+//                           (Editor/AI + Canvas, matches the 1080p focus view)
+function isLargeWindow() {
+    return window.matchMedia('(min-width: 3000px)').matches;
+}
+
 function initCanvasFocusToggle() {
     const btn = document.getElementById('canvas-toggle-btn');
     if (!btn) return;
 
     function updateIcon() {
-        const active = document.body.classList.contains('canvas-focus-mode');
-        btn.title = active
-            ? 'Restore main view'
-            : 'Show canvas / hide main view';
-        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        const canvasFocus = document.body.classList.contains('canvas-focus-mode');
+        const taskFocus = document.body.classList.contains('task-focus-mode');
+        let title;
+
+        if (isLargeWindow()) {
+            if (canvasFocus)    title = 'Focus on selected task';
+            else if (taskFocus) title = 'Show all windows';
+            else                title = 'Hide canvas';
+        } else {
+            title = canvasFocus
+                ? 'Restore main view'
+                : 'Show canvas / hide main view';
+        }
+
+        btn.title = title;
+        btn.setAttribute('aria-pressed', (canvasFocus || taskFocus) ? 'true' : 'false');
     }
 
     btn.addEventListener('click', () => {
-        document.body.classList.toggle('canvas-focus-mode');
+        const body = document.body;
+
+        if (isLargeWindow()) {
+            if (body.classList.contains('canvas-focus-mode')) {
+                // Hide canvas → focus on selected task (main view hidden)
+                body.classList.remove('canvas-focus-mode');
+                body.classList.add('task-focus-mode');
+            } else if (body.classList.contains('task-focus-mode')) {
+                // Focus on selected task → show everything again
+                body.classList.remove('task-focus-mode');
+            } else {
+                // Normal → hide canvas
+                body.classList.add('canvas-focus-mode');
+            }
+        } else {
+            // 1080p/HD behavior unchanged: only toggle the canvas focus mode
+            body.classList.remove('task-focus-mode');
+            body.classList.toggle('canvas-focus-mode');
+        }
+
         updateIcon();
         // Let FullCalendar and other listeners know the layout changed
         window.dispatchEvent(new Event('resize'));
     });
 
-    // Keep the icon in sync if the class is changed elsewhere
+    // If the window crosses back below 3000px while the 4k-only task-focus
+    // layout is active, convert it to the equivalent 1080p canvas-focus mode
+    // (both show only Task Editor + AI + Canvas).
+    function normalizeBreakpointState() {
+        if (!isLargeWindow() && document.body.classList.contains('task-focus-mode')) {
+            document.body.classList.remove('task-focus-mode');
+            document.body.classList.add('canvas-focus-mode');
+            window.dispatchEvent(new Event('resize'));
+        }
+        updateIcon();
+    }
+
+    // Keep the icon in sync if the classes are changed elsewhere
     updateIcon();
     new MutationObserver(updateIcon).observe(document.body, {
         attributes: true, attributeFilter: ['class']
     });
+    window.addEventListener('resize', normalizeBreakpointState);
 }
 
 // Tab navigation
